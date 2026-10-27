@@ -20,14 +20,19 @@ export function fitImageCells(
   maxCols: number,
   maxRows: number,
 ): { cols: number; rows: number } {
-  const ratio = Math.max(0.1, Math.min(10, imgHeight / Math.max(1, imgWidth)));
-  let cols = Math.max(1, maxCols);
-  let rows = Math.max(1, Math.round(cols / (2 * ratio)));
-  if (rows > maxRows) {
-    rows = Math.max(1, maxRows);
-    cols = Math.max(1, Math.min(maxCols, Math.round(2 * rows * ratio)));
-  }
-  return { cols, rows };
+  const width = Math.max(1, imgWidth);
+  const height = Math.max(1, imgHeight);
+  const colLimit = Math.max(1, Math.floor(maxCols));
+  const rowLimit = Math.max(1, Math.floor(maxRows));
+  // 先按像素视口等比缩放，再换算回格数。直接用高宽比在格数上互算会把
+  // 9×18 的非方形字符格算反，宽图因此触错高度上限并被压成窄条。
+  const scale = Math.min(1, (colLimit * PREVIEW_CELL_W) / width, (rowLimit * PREVIEW_CELL_H) / height);
+  const pxW = Math.max(1, Math.round(width * scale));
+  const pxH = Math.max(1, Math.round(height * scale));
+  return {
+    cols: Math.max(1, Math.min(colLimit, Math.ceil(pxW / PREVIEW_CELL_W))),
+    rows: Math.max(1, Math.min(rowLimit, Math.ceil(pxH / PREVIEW_CELL_H))),
+  };
 }
 
 /** sixel 渲染的字符格像素尺寸（与 imageBlock.renderSixel 同一组常量）。 */

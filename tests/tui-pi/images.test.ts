@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { extractImageContent, ImageAttachmentStore } from '../../src/chat/imageAttachment.js';
+import { PiChat } from '../../src/tui-pi/PiChat.js';
 
 const PNG = 'iVBORw0KGgo=';
 
@@ -36,14 +37,36 @@ describe('图片占位符提交路径', () => {
     expect(r.imageCount).toBe(0);
   });
 
-  it('陈旧占位符（池里已无）留作文本，不报错', () => {
+  it('会话切换后的陈旧占位符保留文本并返回失效 id', () => {
     const store = new ImageAttachmentStore();
     const att = store.add(PNG, 'image/png', 10, 10);
     const text = `x ${att.placeholder}`;
     store.clear();
     const r = extractImageContent(text, store);
     expect(r.imageCount).toBe(0);
+    expect(r.staleImageIds).toEqual([att.id]);
     expect(r.content).toBe(text);
+  });
+
+  it('失效占位符提交被拦截且不启动回合', async () => {
+    const store = new ImageAttachmentStore();
+    const att = store.add(PNG, 'image/png', 10, 10);
+    store.clear();
+    const chat = Object.create(PiChat.prototype) as any;
+    chat.deps = { ctx: { cwd: process.cwd() } };
+    chat.images = store;
+    chat.history = [];
+    chat.busy = false;
+    const notes: any[] = [];
+    chat.push = (item: unknown) => notes.push(item);
+
+    await chat.runTurn(`重发 ${att.placeholder}`);
+
+    expect(notes).toHaveLength(1);
+    expect(notes[0].kind).toBe('error');
+    expect(notes[0].text).toContain('重新贴图');
+    expect(chat.history).toHaveLength(0);
+    expect(chat.busy).toBe(false);
   });
 
   it('多张图按出现顺序展开', () => {

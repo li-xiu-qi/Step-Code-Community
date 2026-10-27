@@ -20,28 +20,47 @@ export interface SearchHit {
 
 /** 失败归类：驱动冷却时长与是否值得降级。 */
 export type FailureKind =
-  /** 配额/订阅/鉴权问题（401/403/429、plan 过期）：长冷却，立刻降级。 */
+  /** 瞬时速率、QPS 或并发限制：短冷却，立即降级到其他凭据或 provider。 */
+  | 'rate_limit'
+  /** 明确的使用额度耗尽：长冷却，立即降级。 */
   | 'quota'
+  /** Key 无效、权限不足或订阅失效：长冷却，立即降级。 */
+  | 'auth'
   /** 上游 HTTP 错误（非配额类 4xx/5xx）：中冷却，可降级。 */
   | 'http'
   /** 网络层失败（DNS/连接/超时/中断）：短冷却，可降级。 */
   | 'network'
   /** 返回解析失败（HTML 改版等）：中冷却，可降级。 */
   | 'parse'
-  /** 未配置（缺 key）：本进程内永久跳过。 */
+  /** 本地配置缺失或账号未开通服务：长冷却；缺 key 时仍在组链阶段直接跳过。 */
   | 'config'
   /** 不该降级的失败（451 内容审核是查询词本身被拦，换一家等于绕过平台审核边界）：
    *  路由遇到直接上抛，不记冷却、不尝试下一家。 */
   | 'fatal';
 
+export interface SearchProviderErrorOptions {
+  /** 上游业务错误码（如 10406、700429、rate_limited）。 */
+  readonly code?: string;
+  /** 覆盖该次失败的冷却时长；rate_limit 仍受短冷却上限约束。 */
+  readonly cooldownMs?: number;
+  /** 实际请求端点，供 Plan/API 等通道诊断；持久化前去 query。 */
+  readonly endpoint?: string;
+}
+
 export class SearchProviderError extends Error {
   readonly kind: FailureKind;
   readonly status?: number;
-  constructor(kind: FailureKind, message: string, status?: number) {
+  readonly code?: string;
+  readonly cooldownMs?: number;
+  readonly endpoint?: string;
+  constructor(kind: FailureKind, message: string, status?: number, options: SearchProviderErrorOptions = {}) {
     super(message);
     this.name = 'SearchProviderError';
     this.kind = kind;
     this.status = status;
+    this.code = options.code;
+    this.cooldownMs = options.cooldownMs;
+    this.endpoint = options.endpoint;
   }
 }
 

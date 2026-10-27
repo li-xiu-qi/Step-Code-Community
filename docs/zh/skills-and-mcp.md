@@ -65,7 +65,24 @@ disabled_skills = ["team-noisy-skill"]
 
 ### 内置技能
 
-`update-config` 随包内置（优先级最低，可被同名技能遮蔽，也可经 `disabled_skills` 排除）：内嵌 config.toml 的真实键表与「副本编辑 → 校验 → 备份 → 覆盖 → `/reload` 路由」变更协议，模型需要查看或修改配置时走它能拿到一手知识，不用猜键名。配套命令行校验入口 `step doctor config <路径>`。
+`update-config` 随包内置（优先级最低，可被同名技能遮蔽，也可经 `disabled_skills` 排除）：内嵌 config.toml 的真实键表与「副本编辑 → 校验 → 备份 → 覆盖 → `/reload` 路由」变更协议，模型需要查看或修改配置时走它能拿到一手知识，不用猜键名。配套命令行校验入口 `step-code doctor config <路径>`。
+
+### 激活统计与增量缓存
+
+用 `/skill usage` 查看当前工作目录的 Skill 激活报表，`/skill usage global` 查看全部会话桶。离线环境使用相同数据：
+
+```bash
+step-code skill usage              # 当前目录表格
+step-code skill usage global       # 全部会话桶表格
+step-code skill usage json         # 当前目录 JSON
+step-code skill usage global json  # 全部会话桶 JSON
+```
+
+报表包含累计激活数、近 30 天、近 90 天、首次与最近激活时间、主会话与子 Agent 分项，以及 `tool`、`injection`、`command` 触发类型和当前清单可见性。表格与 JSON 来自同一份聚合结果；离线命令不创建 provider、不访问模型 API。
+
+统计事实源是主会话 `.wire.jsonl` 与子 Agent `.full.jsonl`。每个工作目录桶用 `_skill-activation-cache.json` 保存可重建的字节游标，首次回填历史，之后只读新增部分；跨 fork 按原始调用或消息 ID 去重。无变化时只检查文件元数据，不重复读取日志正文。
+
+「激活」只覆盖 `skill` 工具、`/skill` 和自定义命令中的主动激活信封。直接 `read_file`、直接执行脚本、阅读 references、插件 sessionStart 自动加载和其他 CLI 不计入。无激活记录不等于无用，也不能单独作为合并、停止分发或归档依据。
 
 ## 插件（Plugin）
 

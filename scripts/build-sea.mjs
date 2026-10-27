@@ -19,7 +19,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { get } from 'node:https';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import AdmZip from 'adm-zip';
@@ -156,7 +156,11 @@ function codesign(args, label) {
 }
 
 const { name: target, spec } = resolveTarget();
-const exeOut = join(outDir, `step-code-${target}${spec.exeSuffix}`);
+// 默认覆盖正式产物；运行中的旧 exe 可用 --out=<path> 生成独立候选，避免 Windows EBUSY。
+const outOverride = process.argv.find((a) => a.startsWith('--out='))?.slice('--out='.length);
+const exeOut = outOverride !== undefined && outOverride !== ''
+  ? resolve(root, outOverride)
+  : join(outDir, `step-code-${target}${spec.exeSuffix}`);
 const blobOut = join(outDir, `sea-prep-${target}.blob`);
 const seaMain = join(outDir, `sea-main-${target}.mjs`);
 const seaConfigPath = join(outDir, `sea-config-${target}.json`);
@@ -166,6 +170,7 @@ if (!existsSync(bundle)) {
   process.exit(1);
 }
 mkdirSync(outDir, { recursive: true });
+mkdirSync(dirname(exeOut), { recursive: true });
 console.log(`SEA target: ${target}`);
 
 // SEA 入口不需要 shebang（可执行文件直接执行），剥掉避免 ESM 解析报错
@@ -228,7 +233,7 @@ if (spec.platform !== 'win32') chmodSync(exeOut, 0o755);
 // （certutil / shasum / sha256sum），输出格式也不一致，用 node 算一次保证三端格式相同。
 const digest = createHash('sha256').update(readFileSync(exeOut)).digest('hex');
 const shaFile = `${exeOut}.sha256`;
-writeFileSync(shaFile, `${digest}  step-code-${target}${spec.exeSuffix}\n`);
+writeFileSync(shaFile, `${digest}  ${basename(exeOut)}\n`);
 
 console.log(`SEA 构建完成: ${exeOut}`);
 console.log(`sha256: ${digest}`);

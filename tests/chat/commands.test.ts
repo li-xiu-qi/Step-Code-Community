@@ -81,6 +81,9 @@ describe('SLASH_COMMANDS 注册表', () => {
     // 无参只读列清单 → 即时；带参注入正文改动对话 → 排队
     expect(busyRoute('skill', '')).toBe('instant');
     expect(busyRoute('skill', 'foo')).toBe('queue');
+    expect(busyRoute('skill', 'usage')).toBe('instant');
+    expect(busyRoute('skill', 'usage global')).toBe('instant');
+    expect(busyRoute('skill', 'usage json')).toBe('queue');
   });
 
   it('包含 plugin 命令：管理子命令不碰对话状态，busy 时均即时', () => {

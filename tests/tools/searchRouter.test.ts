@@ -2,17 +2,18 @@
  * 多提供商搜索路由测试：链组装、失败降级、冷却跳过、聚合错误。
  * fetch 一律 stub，不打真实网络。
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildChain, routedWebSearch, DEFAULT_PROVIDER_ORDER } from '../../src/tools/search/router.js';
 import { SearchProviderError } from '../../src/tools/search/providers/types.js';
+import { SearchHealth } from '../../src/tools/search/health.js';
 
 let base: string;
 let healthPath: string;
-// 本机用户环境变量持久存在 ANYSEARCH_API_KEY，会漏进测试改变链构成——隔离之。
-const ENV_KEYS = ['ANYSEARCH_API_KEY', 'TAVILY_API_KEY', 'DOUBAO_SEARCH_API_KEY'] as const;
+// 本机用户环境变量会漏进测试改变链构成，统一隔离。
+const ENV_KEYS = ['KIMI_API_KEY', 'ANYSEARCH_API_KEY', 'TAVILY_API_KEY', 'DOUBAO_SEARCH_API_KEY'] as const;
 const savedEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {
@@ -62,6 +63,44 @@ describe('buildChain', () => {
     expect(tavily?.key).toBe('tvly-x');
   });
 
+  it('多 key：主 key 优先、keys 顺序展开、重复去除且 scope 不含明文 key', () => {
+    const chain = buildChain({ providers: ['anysearch'], anysearch: { key: 'A', keys: ['B', 'A', 'C'] } }, SESSION);
+    expect(chain.map((c) => c.key)).toEqual(['A', 'B', 'C']);
+    expect(chain.map((c) => c.credential)).toEqual([1, 2, 3]);
+    expect(new Set(chain.map((c) => c.healthKey)).size).toBe(3);
+    for (const item of chain) {
+      expect(item.healthKey.startsWith('anysearch@')).toBe(true);
+      expect(item.healthKey).not.toContain(item.key!);
+    }
+  });
+
+  it('阶跃标准 API 与 Step Plan 使用不同健康 scope', () => {
+    const api = buildChain({ web: { url: 'https://api.stepfun.com/v1' }, key: 'K' }, SESSION)[0]!;
+    const plan = buildChain({ url: 'https://api.stepfun.com/step_plan/v1', key: 'K' }, SESSION)[0]!;
+    expect(api.healthKey).not.toBe(plan.healthKey);
+  });
+
+  it('stepfun-plan 可显式关闭且不影响 stepfun-api 入链', () => {
+    const chain = buildChain({
+      providers: ['stepfun-plan', 'stepfun-api'],
+      stepfunPlan: { enabled: false },
+      stepfunApi: { url: 'https://api.stepfun.com/v1', key: 'K' },
+    }, SESSION);
+    expect(chain.map((c) => c.provider.name)).toEqual(['stepfun-api']);
+    expect(chain[0]!.baseUrl).toBe('https://api.stepfun.com/v1/search');
+  });
+
+  it('新阶跃通道只在 origin 一致时复用主会话 key', () => {
+    const custom = buildChain(
+      { providers: ['stepfun-api', 'stepfun-plan'] },
+      { apiKey: 'sk-custom-session', baseUrl: 'https://proxy.example.com/v1' },
+    );
+    expect(custom).toHaveLength(0);
+
+    const official = buildChain({ providers: ['stepfun-api', 'stepfun-plan'] }, SESSION);
+    expect(official.map((c) => c.key)).toEqual(['sk-test', 'sk-test']);
+  });
+
   it('providers 给了空链时 buildChain 返回空', () => {
     const chain = buildChain({ providers: ['tavily'] }, SESSION); // tavily 无 key
     expect(chain).toHaveLength(0);
@@ -87,7 +126,7 @@ describe('routedWebSearch 降级', () => {
     });
   }
 
-  it('stepfun 配额失败 → 自动降级 tavily 命中，并标注来源与降级数', async () => {
+  it('stepfun 鉴权失败 → 自动降级 tavily 命中，并标注来源与降级数', async () => {
     stubFetchSequence({
       'stepfun.com': () => new Response('you have no active step plan subscription', { status: 400 }),
       'tavily.com': () => new Response(TAVILY_JSON, { status: 200 }),
@@ -97,7 +136,89 @@ describe('routedWebSearch 降级', () => {
     expect(outcome.hits).toHaveLength(2);
     expect(outcome.attempts).toHaveLength(1);
     expect(outcome.attempts[0]!.provider).toBe('stepfun');
-    expect(outcome.attempts[0]!.error).toContain('quota');
+    expect(outcome.attempts[0]!.error).toContain('auth');
+  });
+
+  it('stepfun-plan 失败后由 stepfun-api 接管并标注真实通道', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', async (url: unknown) => {
+      const u = String(url);
+      urls.push(u);
+      if (u.includes('/step_plan/v1/search')) return new Response('no active step plan subscription', { status: 400 });
+      if (u.includes('/v1/search')) {
+        return new Response(JSON.stringify({ results: [{ title: 'API 结果', url: 'https://a.com', position: 1 }] }), { status: 200 });
+      }
+      throw new Error(`未 stub 的请求：${u}`);
+    });
+    const outcome = await routedWebSearch({
+      query: '测试',
+      n: 2,
+      searchCfg: {
+        providers: ['stepfun-plan', 'stepfun-api'],
+        stepfunPlan: { url: 'https://api.stepfun.com/step_plan/v1', key: 'K' },
+        stepfunApi: { url: 'https://api.stepfun.com/v1', key: 'K' },
+      },
+      session: SESSION,
+      healthPath,
+    });
+    expect(outcome.provider).toBe('stepfun-api');
+    expect(outcome.attempts[0]).toMatchObject({ provider: 'stepfun-plan' });
+    expect(outcome.attempts[0]!.error).toContain('auth');
+    expect(urls).toEqual([
+      'https://api.stepfun.com/step_plan/v1/search',
+      'https://api.stepfun.com/v1/search',
+    ]);
+  });
+
+  it('多 key：第一把鉴权失败后第二把接管，成功不会清除第一把冷却', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
+      const auth = (init!.headers as Record<string, string>).Authorization;
+      calls.push(auth);
+      if (auth === 'Bearer A') return new Response('bad key', { status: 401 });
+      return new Response(JSON.stringify({ data: { results: [{ title: '甲', url: 'https://a.com', content: '正文' }] } }), { status: 200 });
+    });
+    const args = {
+      query: '敏感查询词',
+      n: 2,
+      searchCfg: { providers: ['anysearch'], anysearch: { key: 'A', keys: ['B'] } } as const,
+      session: SESSION,
+      healthPath,
+    };
+    const first = await routedWebSearch(args);
+    expect(first.provider).toBe('anysearch');
+    expect(calls).toEqual(['Bearer A', 'Bearer B']);
+    expect(first.attempts[0]).toMatchObject({ provider: 'anysearch', credential: 1 });
+
+    const second = await routedWebSearch(args);
+    expect(calls).toEqual(['Bearer A', 'Bearer B', 'Bearer B']);
+    expect(second.attempts[0]).toMatchObject({ provider: 'anysearch', credential: 1 });
+    expect(second.attempts[0]!.error).toContain('auth');
+
+    const persisted = readFileSync(healthPath, 'utf8');
+    expect(persisted).toContain('anysearch@');
+    expect(persisted).not.toContain('Bearer A');
+    expect(persisted).not.toContain('Bearer B');
+    expect(persisted).not.toContain('敏感查询词');
+  });
+
+  it('Kimi 瞬时 429 只冷却 60 秒并立即降级', async () => {
+    stubFetchSequence({
+      'moonshot.cn': () => new Response(JSON.stringify({ error: { message: 'organization qps limit exceeded', type: 'rate_limited' } }), { status: 429 }),
+      'tavily.com': () => new Response(TAVILY_JSON, { status: 200 }),
+    });
+    const outcome = await routedWebSearch({
+      query: 'x',
+      n: 2,
+      searchCfg: { providers: ['kimi', 'tavily'], kimi: { key: 'K', url: 'https://api.moonshot.cn/v1/tools' }, tavily: TAVILY_CFG },
+      session: SESSION,
+      healthPath,
+    });
+    expect(outcome.provider).toBe('tavily');
+    expect(outcome.attempts[0]!.error).toContain('rate_limit');
+    const health = JSON.parse(readFileSync(healthPath, 'utf8')) as { providers: Record<string, { cooldownUntil: number; lastFailure: { at: number; kind: string } }> };
+    const entry = Object.values(health.providers).find((v) => v.lastFailure.kind === 'rate_limit')!;
+    expect(entry.cooldownUntil - entry.lastFailure.at).toBe(60_000);
   });
 
   it('全部失败 → 聚合错误列出每家原因', async () => {
@@ -108,6 +229,28 @@ describe('routedWebSearch 降级', () => {
     await expect(
       routedWebSearch({ query: 'x', n: 5, searchCfg: { providers: ['stepfun', 'tavily'], tavily: TAVILY_CFG }, session: SESSION, healthPath }),
     ).rejects.toThrow(/stepfun.*tavily/s);
+  });
+
+  it('全部失败时聚合错误与健康记录都不回显查询词或 key', async () => {
+    const secret = 'sk-search-secret-123';
+    const query = 'private-query-123';
+    vi.stubGlobal('fetch', async () => new Response(`bad ${secret} for ${query}`, { status: 401 }));
+    const result = await routedWebSearch({
+      query,
+      n: 2,
+      searchCfg: { providers: ['stepfun-api'], stepfunApi: { key: secret } },
+      session: SESSION,
+      healthPath,
+    }).then(() => null, (error: unknown) => error);
+
+    expect(result).toBeInstanceOf(SearchProviderError);
+    const message = (result as Error).message;
+    expect(message).not.toContain(secret);
+    expect(message).not.toContain(query);
+    expect(message).toContain('<redacted>');
+    const persisted = readFileSync(healthPath, 'utf8');
+    expect(persisted).not.toContain(secret);
+    expect(persisted).not.toContain(query);
   });
 
   it('配额失败的提供商进入冷却：下一次直接跳过不再请求', async () => {
@@ -169,6 +312,15 @@ describe('routedWebSearch 降级', () => {
     ).rejects.toThrow(/quota/);
   });
 
+  it('doubao 700429 请求频率超限归类 rate_limit', async () => {
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({
+      ResponseMetadata: { Error: { CodeN: 700429, Message: 'Request frequency exceeded the limit' } },
+    }), { status: 200 }));
+    await expect(
+      routedWebSearch({ query: 'x', n: 5, searchCfg: { providers: ['doubao'], doubao: { key: 'db-x' } }, session: SESSION, healthPath }),
+    ).rejects.toThrow(/rate_limit/);
+  });
+
   it('stepfun 配额失败 → 自动降级 kimi 命中（text_query 请求体 + search_results 解析）', async () => {
     let kimiBody: unknown;
     vi.stubGlobal('fetch', async (url: unknown, init?: RequestInit) => {
@@ -204,6 +356,37 @@ describe('routedWebSearch 降级', () => {
     expect(outcome.hits).toHaveLength(2);
   });
 
+  it('kimi 开放平台：发送 limit 与 include_content', async () => {
+    let requestBody: unknown;
+    vi.stubGlobal('fetch', async (url: unknown, init?: RequestInit) => {
+      expect(String(url)).toBe('https://api.moonshot.cn/v1/tools/search');
+      requestBody = JSON.parse(init!.body as string);
+      return new Response(JSON.stringify({ search_results: [] }), { status: 200 });
+    });
+    await routedWebSearch({
+      query: '测试',
+      n: 8,
+      searchCfg: { providers: ['kimi'], kimi: { key: 'sk-kimi-x', url: 'https://api.moonshot.cn/v1/tools' } },
+      session: SESSION,
+      healthPath,
+    });
+    expect(requestBody).toEqual({ text_query: '测试', limit: 8, include_content: true });
+  });
+
+  it('kimi 开放平台：text 正文进入 content', async () => {
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({
+      search_results: [{ title: '甲', url: 'https://a.com', snippet: '摘要甲', text: '正文甲' }],
+    }), { status: 200 }));
+    const outcome = await routedWebSearch({
+      query: '测试',
+      n: 5,
+      searchCfg: { providers: ['kimi'], kimi: { key: 'sk-kimi-x', url: 'https://api.moonshot.cn/v1/tools' } },
+      session: SESSION,
+      healthPath,
+    });
+    expect(outcome.hits[0]).toMatchObject({ snippet: '摘要甲', content: '正文甲' });
+  });
+
   it('用户中断（父 signal）不降级，直接上抛', async () => {
     const parent = new AbortController();
     vi.stubGlobal('fetch', async (_url: unknown, init?: { signal?: AbortSignal }) => {
@@ -221,5 +404,23 @@ describe('routedWebSearch 降级', () => {
     await expect(
       routedWebSearch({ query: 'x', n: 5, searchCfg: { providers: ['tavily'] }, session: SESSION, healthPath }),
     ).rejects.toThrow(SearchProviderError);
+  });
+});
+
+describe('SearchHealth 同进程并发实例', () => {
+  it('交替写入保留其他实例已落盘的 scope', () => {
+    const first = new SearchHealth(healthPath);
+    const second = new SearchHealth(healthPath);
+    first.recordFailure('first', new SearchProviderError('http', 'first failed'), 1000);
+    second.recordFailure('second', new SearchProviderError('http', 'second failed'), 1000);
+
+    const readScopes = (): string[] => {
+      const disk = JSON.parse(readFileSync(healthPath, 'utf8')) as { providers: Record<string, unknown> };
+      return Object.keys(disk.providers).sort();
+    };
+    expect(readScopes()).toEqual(['first', 'second']);
+
+    first.recordSuccess('first');
+    expect(readScopes()).toEqual(['second']);
   });
 });

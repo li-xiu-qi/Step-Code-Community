@@ -1,4 +1,5 @@
 import type { StoredMessage } from '../agent/message.js';
+import { isImagePathMarker } from './imageAttachment.js';
 import type { DisplayItem } from './types.js';
 
 /**
@@ -12,6 +13,7 @@ export function extractUserText(msg: StoredMessage): string {
   return content
     .filter((b): b is { type: 'text'; text: string } => (b as { type?: string }).type === 'text')
     .map((b) => b.text)
+    .filter((text) => !isImagePathMarker(text))
     .join('');
 }
 

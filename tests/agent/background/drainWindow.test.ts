@@ -176,13 +176,13 @@ describe('takeOver 接管已退出的进程', () => {
     expect(mgr.get(id)?.status).toBe('running');
     expect(mgr.detach(id, true)).toBe(true);
     const t0 = Date.now();
-    for (let i = 0; i < 60 && mgr.get(id)?.status === 'running'; i++) {
+    for (let i = 0; i < 100 && mgr.get(id)?.status === 'running'; i++) {
       await sleep(100);
     }
     const elapsed = Date.now() - t0;
     expect(mgr.get(id)?.status).toBe('completed');
-    // 排空窗口硬上限 2s + 轮询余量，远小于孙进程的 8s 寿命
-    expect(elapsed).toBeLessThan(5_000);
+    // 排空窗口硬上限 5s + 高负载轮询余量，不能等持续输出的孙进程自然结束。
+    expect(elapsed).toBeLessThan(8_000);
     mgr.stop(id);
   }, 20000);
 });

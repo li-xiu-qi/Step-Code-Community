@@ -33,8 +33,14 @@ program
   .option('--pi', '用 pi-tui 前端渲染交互界面')
   .option('--no-skills', '禁用 skill 清单注入（调试用：排除 skill 路由对模型的干扰）')
   .option('--no-agents-md', '禁用 AGENTS.md 加载（调试用：排除项目约定对模型的干扰）')
-  .option('--acp', 'ACP 服务端模式：stdin/stdout JSON-RPC，供 IDE 等外部工具驱动')
-  .parse();
+  .option('--acp', 'ACP 服务端模式：stdin/stdout JSON-RPC，供 IDE 等外部工具驱动');
+
+// 堆重启动会插入 Node 诊断参数，直接 parse() 会错位吞掉第一个业务参数。
+// 优先使用 main.ts 保存的原始 argv，并在读取后删除，避免继续传给孙进程。
+const reexecArgs = process.env.STEP_CODE_HEAP_REEXEC_ARGS;
+delete process.env.STEP_CODE_HEAP_REEXEC_ARGS;
+const argv = reexecArgs === undefined ? process.argv : JSON.parse(reexecArgs) as string[];
+program.parse(argv);
 
 // --help / --version 由 commander 在 parse() 内处理并 process.exit，不会执行到此。
 // 后续所有命令路径都需要完整 agent 栈，统一委托给 cli-app.ts。
@@ -73,6 +79,32 @@ if (args0 === 'doctor') {
   const res = await runDoctorConfig(program.args[2], { testCapabilities });
   if (res.stdout !== undefined) process.stdout.write(res.stdout);
   if (res.stderr !== undefined) process.stderr.write(res.stderr);
+  process.exit(res.code);
+}
+
+// step skill usage [global] [json]：只读 Skill 激活统计，不创建 provider、不访问模型 API。
+if (args0 === 'skill') {
+  if (program.args[1] !== 'usage') {
+    process.stderr.write('usage: step skill usage [global] [json]\n');
+    process.exit(1);
+  }
+  const tokens = program.args.slice(2);
+  const unknown = tokens.filter((a) => a !== 'global' && a !== 'json');
+  if (unknown.length > 0) {
+    process.stderr.write(`未知参数：${unknown.join('、')}。用法：step skill usage [global] [json]\n`);
+    process.exit(1);
+  }
+  const { configureLogger } = await import('./utils/logger.js');
+  const { runSkillUsageCommand } = await import('./session/skillActivationCommand.js');
+  const { resolve } = await import('node:path');
+  configureLogger({ mode: 'headless' });
+  const cwd = program.opts().cwd !== undefined ? resolve(program.opts().cwd) : process.cwd();
+  const res = await runSkillUsageCommand({
+    cwd,
+    scope: tokens.includes('global') ? 'global' : 'cwd',
+    format: tokens.includes('json') ? 'json' : 'table',
+  });
+  process.stdout.write(res.stdout);
   process.exit(res.code);
 }
 

@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { anysearchProvider } from '../../src/tools/search/providers/anysearch.js';
+import { doubaoProvider } from '../../src/tools/search/providers/doubao.js';
 
 describe('anysearchProvider', () => {
   it('data.results 包装解析', async () => {
@@ -32,11 +33,53 @@ describe('anysearchProvider', () => {
     }
   });
 
-  it('429 归类为 quota（驱动长冷却）', async () => {
+  it('429 默认归类为 rate_limit（驱动短冷却）', async () => {
     const original = globalThis.fetch;
-    globalThis.fetch = (async () => ({ ok: false, status: 429 }) as Response) as typeof fetch;
+    globalThis.fetch = (async () => new Response('rate limited', { status: 429 })) as typeof fetch;
     try {
-      await expect(anysearchProvider.search({ query: 'q', n: 5, key: 'k' })).rejects.toMatchObject({ kind: 'quota' });
+      await expect(anysearchProvider.search({ query: 'q', n: 5, key: 'k' })).rejects.toMatchObject({ kind: 'rate_limit', cooldownMs: 60_000 });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it('402 当日免费额度耗尽归类为 quota', async () => {
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(JSON.stringify({ message: 'You reached your API key total free quota for today' }), { status: 402 })) as typeof fetch;
+    try {
+      await expect(anysearchProvider.search({ query: 'q', n: 5, key: 'k' })).rejects.toMatchObject({ kind: 'quota', status: 402 });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});
+
+describe('doubaoProvider HTTP 错误', () => {
+  it('非 JSON 429 保留 HTTP 分类与 Retry-After', async () => {
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => new Response('<html>Too Many Requests</html>', {
+      status: 429,
+      headers: { 'retry-after': '2' },
+    })) as typeof fetch;
+    try {
+      await expect(doubaoProvider.search({ query: 'q', n: 5, key: 'k' })).rejects.toMatchObject({
+        kind: 'rate_limit',
+        status: 429,
+        cooldownMs: 2000,
+      });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it('成功响应的坏 JSON 仍归为 parse', async () => {
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => new Response('<html>not json</html>', { status: 200 })) as typeof fetch;
+    try {
+      await expect(doubaoProvider.search({ query: 'q', n: 5, key: 'k' })).rejects.toMatchObject({
+        kind: 'parse',
+        status: 200,
+      });
     } finally {
       globalThis.fetch = original;
     }

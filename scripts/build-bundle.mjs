@@ -40,6 +40,10 @@ await build({
   define: {
     __STEP_BUILD_INFO__: JSON.stringify(JSON.stringify(buildInfo)),
     'process.env.NODE_ENV': '"production"',
+    // sixel 包的 upng.js 用 `module.exports = UPNG = {}` 隐式全局赋值，ESM 严格模式下
+    // 抛 ReferenceError。define 把裸 UPNG 替换为 globalThis.UPNG，赋值合法且不影响
+    // Quantizer.js（它走 require("./upng") 拿模块导出，不碰全局 UPNG）。
+    'UPNG': 'globalThis.UPNG',
   },
   // 静音 assign-to-define：唯一预期来源是 dist/main.js 那行
   // `process.env.NODE_ENV ??= 'production'`（运行时引导，服务 tsc 直出与 tsx 直跑两条

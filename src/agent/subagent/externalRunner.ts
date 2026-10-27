@@ -93,7 +93,7 @@ function runClaudeCode(
     const args = config.promptVia === 'arg' ? [...config.args, task] : config.args;
     let child: ChildProcess;
     try {
-      child = spawn(config.command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      child = spawn(config.command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
     } catch (e: any) {
       settle({ summary: `无法启动外部 agent（${config.command}）：${e.message}`, isError: true, cause: e });
       return;
@@ -135,6 +135,72 @@ function runClaudeCode(
 
 // ─── Codex JSON-RPC 驱动 ────────────────────────────────────────────────────
 
+/** 等待 stdio 也已关闭的 close；只有 exitCode 时管道与孙进程仍可能没收束。 */
+function waitForChildClose(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+  const exited = child.exitCode !== null || child.signalCode !== null;
+  const stdioClosed = (child.stdout === null || child.stdout.destroyed) && (child.stderr === null || child.stderr.destroyed);
+  if (exited && stdioClosed) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let timer: NodeJS.Timeout;
+    const done = (closed: boolean): void => {
+      clearTimeout(timer);
+      child.removeListener('close', onClose);
+      resolve(closed);
+    };
+    const onClose = (): void => done(true);
+    timer = setTimeout(() => done(false), timeoutMs);
+    timer.unref?.();
+    child.once('close', onClose);
+  });
+}
+
+/** Windows 的 taskkill 必须等到执行结束；spawn 后立即返回会留下根进程先退出的竞态。 */
+async function terminateWindowsTreeAndWait(child: ChildProcess, timeoutMs: number): Promise<void> {
+  if (process.platform !== 'win32' || child.pid === undefined) return;
+  await new Promise<void>((resolve) => {
+    let killer: ChildProcess;
+    try {
+      killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    } catch {
+      resolve();
+      return;
+    }
+    let settled = false;
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      try { killer.kill('SIGKILL'); } catch { /* 已退出 */ }
+      done();
+    }, timeoutMs);
+    timer.unref?.();
+    killer.once('error', done);
+    killer.once('close', done);
+  });
+}
+
+/** 正常结束与中断共用同一条清理路径；返回 false 时调用方不能把结果伪装成完整成功。 */
+async function disposeCodexChild(child: ChildProcess, graceMs: number): Promise<boolean> {
+  const endStdin = (): void => {
+    try { child.stdin?.end(); } catch { /* 进程可能已退出 */ }
+  };
+  // 先发起 stdin 关闭，让服务器有机会走正常收尾；随后终止整棵树并等待 taskkill 完成。
+  // 整段清理共享一个截止线，不能每阶段各自等待 5s，叠加成调用方不可控的长阻塞。
+  const deadline = Date.now() + Math.max(graceMs + 250, 8_000);
+  const remaining = (): number => Math.max(1, deadline - Date.now());
+  endStdin();
+  if (process.platform === 'win32') await terminateWindowsTreeAndWait(child, remaining());
+  else terminateProcTree(child, 'SIGTERM');
+  if (await waitForChildClose(child, Math.min(3_000, remaining()))) return true;
+  if (Date.now() >= deadline) return false;
+  terminateProcTree(child, 'SIGKILL');
+  await terminateWindowsTreeAndWait(child, remaining());
+  return waitForChildClose(child, remaining());
+}
+
 /** 驱动 Codex app-server：spawn + JSON-RPC 协议对话。 */
 async function runCodex(
   config: ExternalAgentConfig,
@@ -157,7 +223,7 @@ async function runCodex(
       const argv = process.platform === 'win32'
         ? ['cmd.exe', '/d', '/s', '/c', 'codex', 'app-server', '--stdio']
         : ['codex', 'app-server', '--stdio'];
-      child = spawn(argv[0]!, argv.slice(1), { cwd, env: { ...process.env, ...config.env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      child = spawn(argv[0]!, argv.slice(1), { cwd, env: { ...process.env, ...config.env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
     } catch (e: any) {
       settle({ summary: `无法启动 Codex app-server：${e.message}`, isError: true, cause: e });
       return;
@@ -172,35 +238,48 @@ async function runCodex(
     child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
 
     const wire = new CodexAppServerWire(child.stdout, child.stdin);
+    // 进程级退出也要收束当前 turn：有些退出路径不一定先给 stdout 'end'。
+    child.on('error', () => wire.close());
+    child.on('close', () => wire.close());
     const ac = new AbortController();
-    signal?.addEventListener('abort', () => ac.abort(), { once: true });
-
-    let killed = false;
-    const killTimer = (): void => {
-      if (killed) return;
-      killed = true;
-      // codex 在 Windows 上经 cmd.exe /d /s /c 包装（见上面 spawn 的 argv），child.kill
-      // 只杀 cmd.exe 这个壳，codex app-server 孙进程会逃逸继续跑。必须树杀。
-      terminateProcTree(child, 'SIGTERM');
-      setTimeout(() => terminateProcTree(child, 'SIGKILL'), disposeGrace);
+    let cleanupPromise: Promise<boolean> | undefined;
+    const cleanup = (): Promise<boolean> => {
+      cleanupPromise ??= disposeCodexChild(child, disposeGrace);
+      return cleanupPromise;
     };
-    signal?.addEventListener('abort', killTimer, { once: true });
+    const onAbort = (): void => {
+      ac.abort();
+      void cleanup();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     (async () => {
+      let outcome: SubagentResult = { summary: 'Codex 执行未完成。', isError: true };
       try {
         await wire.initialize(ac.signal);
         await wire.startThread(cwd, ac.signal);
         const result = await wire.runTurn(task, ac.signal);
-        if (result.stopReason === 'aborted') {
-          settle({ summary: 'Codex 任务被中断。', isError: true });
-        } else {
-          settle({ summary: result.text, isError: false });
-        }
+        outcome = result.stopReason === 'aborted'
+          ? { summary: 'Codex 任务被中断。', isError: true }
+          : { summary: result.text, isError: false };
       } catch (e: any) {
-        settle({ summary: `Codex 执行失败：${e.message}${stderr ? '\n' + stderr.slice(-300) : ''}`, isError: true, cause: e });
+        outcome = { summary: `Codex 执行失败：${e.message}${stderr ? '\n' + stderr.slice(-300) : ''}`, isError: true, cause: e };
       } finally {
+        signal?.removeEventListener('abort', onAbort);
         wire.close();
+        // 正常完成也必须清理常驻 app-server；否则每次调用都会遗留子进程和 stdio。
+        const cleaned = await cleanup();
+        if (!cleaned) {
+          outcome = {
+            summary: `${outcome.summary}\nCodex 子进程清理超时，可能存在残留进程，请检查后再继续。`,
+            isError: true,
+            cause: outcome.cause,
+          };
+        }
       }
+      // 结果只能在清理完成后交付。否则调用方拿到 success 时进程仍活着，
+      // 高负载下这段窗口会被放大为可见的进程泄漏与后续资源竞争。
+      settle(outcome);
     })();
   });
 }

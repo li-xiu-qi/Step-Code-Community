@@ -42,6 +42,25 @@ describe('resolveSearchConfig 多提供商段', () => {
     });
   });
 
+  it('keys 字符串数组解析，非法与空数组不进结果', () => {
+    expect(resolveSearchConfig({ anysearch: { key: 'A', keys: ['B', 'C'] } })).toEqual({
+      anysearch: { key: 'A', keys: ['B', 'C'] },
+    });
+    expect(resolveSearchConfig({ anysearch: { keys: ['B', 1, null] } })).toEqual({ anysearch: { keys: ['B'] } });
+    expect(resolveSearchConfig({ anysearch: { keys: [] } })).toEqual({});
+    expect(resolveSearchConfig({ anysearch: { keys: 'B' } })).toEqual({});
+  });
+
+  it('阶跃 api 与 plan 独立配置段解析', () => {
+    expect(resolveSearchConfig({
+      'stepfun-api': { url: 'https://api.stepfun.com/v1', key: 'A' },
+      'stepfun-plan': { url: 'https://api.stepfun.com/step_plan/v1', enabled: false },
+    })).toEqual({
+      stepfunApi: { url: 'https://api.stepfun.com/v1', key: 'A' },
+      stepfunPlan: { url: 'https://api.stepfun.com/step_plan/v1', enabled: false },
+    });
+  });
+
   it('enabled 非布尔不进结果', () => {
     expect(resolveSearchConfig({ anysearch: { enabled: 'yes' } })).toEqual({});
   });

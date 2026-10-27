@@ -1,12 +1,10 @@
 /**
- * Kimi（Moonshot）搜索：POST {baseUrl}/search，Bearer key，body {"text_query": query}。
- * 接口形态逆向自 Kimi Code 2.x 源码（2026-10-13）：
- *   agent-core-v2/src/app/auth/webSearch/providers/moonshot-web-search.ts
- *   agent-core-v2/src/app/auth/webSearch/webSearchService.ts（baseUrl = 渠道 baseUrl + /search）
- * 响应：{ search_results: [{ title, url, snippet, content?, date?, site_name?, icon?, mime? }] }。
- * 接口不接受条数参数，客户端按 n 截断。Kimi Code 会员 plan 自带该服务，
- * key 与 [providers.kimi-code] 渠道同源，但搜索侧需显式配置、不读渠道表。
+ * Kimi（Moonshot）搜索：POST {baseUrl}/search，Bearer key。
+ * 默认 baseUrl 是 Coding Plan 的 https://api.kimi.com/coding/v1，请求体只含 text_query。
+ * 开放平台 Basic 搜索使用 https://api.moonshot.cn/v1/tools，额外支持 limit 与 include_content，
+ * 正文由 text 返回。两种响应统一为 search_results。
  */
+import { classifySearchHttpFailure, readSearchErrorBody } from './httpError.js';
 import { SearchProviderError, type SearchHit, type SearchProvider, type ProviderSearchArgs } from './types.js';
 
 interface KimiSearchResult {
@@ -15,6 +13,7 @@ interface KimiSearchResult {
   url?: string;
   snippet?: string;
   content?: string;
+  text?: string;
   date?: string;
 }
 
@@ -24,27 +23,38 @@ export const kimiProvider: SearchProvider = {
   keyEnv: 'KIMI_API_KEY',
   async search({ query, n, key, baseUrl, signal }: ProviderSearchArgs): Promise<SearchHit[]> {
     if (key === undefined || key === '') throw new SearchProviderError('config', '未配置 Kimi key（[search.kimi] key 或 KIMI_API_KEY）');
-    const url = `${(baseUrl ?? 'https://api.kimi.com/coding/v1').replace(/\/+$/, '')}/search`;
+    const base = (baseUrl ?? 'https://api.kimi.com/coding/v1').replace(/\/+$/, '');
+    const endpoint = `${base}/search`;
+    const body: Record<string, unknown> = { text_query: query };
+    if (/\/v1\/tools$/.test(base)) {
+      body['limit'] = n;
+      body['include_content'] = true;
+    }
     let res: Response;
     try {
-      res = await fetch(url, {
+      res = await fetch(endpoint, {
         method: 'POST',
         headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text_query: query }),
+        body: JSON.stringify(body),
         signal: signal ?? null,
       });
     } catch (e) {
       if (signal?.aborted) throw e;
-      throw new SearchProviderError('network', `请求失败：${(e as Error).message}`);
+      throw new SearchProviderError('network', `请求失败：${(e as Error).message}`, undefined, { endpoint });
     }
     if (!res.ok) {
-      throw new SearchProviderError(res.status === 401 || res.status === 403 || res.status === 429 ? 'quota' : 'http', `HTTP ${res.status}`, res.status);
+      throw classifySearchHttpFailure({
+        status: res.status,
+        bodyText: await readSearchErrorBody(res),
+        retryAfter: res.headers?.get?.('retry-after') ?? null,
+        endpoint,
+      });
     }
     let data: { search_results?: KimiSearchResult[] };
     try {
       data = (await res.json()) as { search_results?: KimiSearchResult[] };
     } catch {
-      throw new SearchProviderError('parse', '返回 JSON 无法解析');
+      throw new SearchProviderError('parse', '返回 JSON 无法解析', res.status, { endpoint });
     }
     return (data.search_results ?? [])
       .filter((r) => typeof r.url === 'string' && typeof r.title === 'string')
@@ -52,8 +62,8 @@ export const kimiProvider: SearchProvider = {
       .map((r) => ({
         title: r.title!,
         url: r.url!,
-        snippet: r.snippet ?? r.content,
-        content: r.content ?? r.snippet,
+        snippet: r.snippet ?? r.content ?? r.text,
+        content: r.text || r.content || r.snippet,
         time: r.date,
       }));
   },

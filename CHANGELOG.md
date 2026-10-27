@@ -12,6 +12,15 @@
 
 - **`/usage` 子 agent 维度与子会话计费落盘**：子 agent 运行时产生的 `model.usage` 事件透传父会话事件日志时打上 `subagentSessionId` 归属标签（取子会话持久 id，resume/fork 后不漂移）；`/usage` 与 `/usage --all` 的主表之外，凡统计窗口内有子 agent 往返，另附一张按子会话分组的附表（轮次、计费量、总量、用过的模型，id 截断 8 位可回 subagents/ 目录定位快照）。子会话的计费总量同时随快照落盘为 `tokensUsed` 字段，resume 从旧值接着累计，交互式跑完事后也能回答「这个子 agent 一共烧了多少」。交互退出时的一行汇总在有子 agent 消耗时追加「（含子 agent N tok）」；无头模式（`-p --output-format json/stream-json`）的 result 事件新增 `subagentBilledTokens` 字段（无子 agent 往返时恒为 0），主循环 `usage.billedTotal` 只反映主会话最后一轮、不含子 agent，这一字段补齐了该盲区。
 - **`/usage` 支持按时间看用量**：新增 `-d` / `-w` / `-m` 三个短参数，分别按日、周、月汇总本工作目录全部会话的 token 消耗。每个时间段一行，给出轮次、token 总量、占比与一条按量归一的横条，趋势一眼可读；缺省回看最近 14 天 / 8 周 / 2 个月，可跟数字自定义（`/usage -m 6` 看 6 个月）。时间按本机日历切分（周从周一起算），与原有的按模型视角互补：一个回答「什么时候烧得多」，一个回答「哪个模型烧得多」。token 累计到十亿后自动换算为 B（如 10.8B），不再用 M 硬撑。统计走桶内增量缓存：首次建立索引需十几秒（有提示），日常查询在百毫秒级。
+- **Kimi 开放平台联网搜索**：`web_search` 可将 `[search.kimi].url` 设为 `https://api.moonshot.cn/v1/tools`，使用开放平台 Basic 搜索。请求会携带结果条数并缓存返回正文，Coding Plan 的默认调用方式不变。
+- **Skill 激活统计与增量缓存**：新增 `/skill usage [global]` 与离线 `step skill usage [global] [json]`，按 Skill 查看累计激活、近 30/90 天、首次与最近激活、主会话与子 Agent 分项、触发来源和当前清单可见性。历史从会话日志回填，逐桶缓存字节游标，后续只读增量；跨 fork 去重，表格与 JSON 共用报表，离线命令不创建 provider 或访问模型 API。无激活记录只作审查入口，不自动判为无用。
+- **阶跃内容搜索双通道**：新增 `stepfun-api` 与 `stepfun-plan` 两个独立 provider，可共用同一把 Key 并按配置顺序降级。订阅有效时优先 Plan，失效或额度耗尽后由标准 API 接管，两个通道的健康状态互不影响；旧 `stepfun` 保持兼容，Plan 可用 `enabled=false` 仅保留配置不发请求。
+- **ACP 能力补齐**：`session/new` 现支持会话级 `mcpServers`（stdio/http/sse），按会话前缀连接并在 `session/close` 或进程退出时断开，动态 MCP 工具按会话过滤，不会串到别的会话；新增 `session/load`（恢复并回放历史文本）、`session/delete`、`session/fork`（分叉出可 resume 的新会话）；prompt 现支持 `resource` / `resource_link` 嵌入式上下文，file 链接降级为本地路径，blob 与音频丢弃并告警；`initialize` 能力声明补齐 `loadSession`、`embeddedContext`、`delete`、`fork` 与 MCP http/sse。`fs/*`、`terminal/*`、`elicitation/*` 仍未实现，相关 capability 继续不声明。
+- **`/context` 接入 StepFun tokenizer 精确计数**：StepFun 端点（`api.stepfun.com` / `api.stepfun.ai`）的 `/context` 不再只给本地字符估算，而是按当前真实请求形状调用平台 token-count 接口（Anthropic Messages 走 `/v1/messages/count_tokens`，OpenAI Chat 走 `/v1/token/count`），分段统计 system prompt、工具定义与消息历史，并用一次完整请求计数作为总占用；无法归入分段的协议外壳单独显示为「请求开销」。报告新增压缩预留与预留后可用量，占用加预留到达上限时给出明确告警。任一段失败、端点不可用、未鉴权或渠道不是 StepFun 时整体回退本地结构估算，不混用半份精确计数；`openai_responses` 与第三方渠道继续走本地估算。
+- **`/context` 消息分类与图片 token 估算**：`/context` 的 messages 行下新增 user inputs / tool results / assistant answers / reasoning / tool calls / injected context 六个子项，直接回答上下文是被对话、工具结果还是注入内容撑大的；分类计数复用压缩链路的同一套 token 估算口径（ASCII÷4 + 非 ASCII×1，图片按固定视觉 token 常数，不按 base64 字符虚增），tokenizer 精确计数下按估算结构比例摊派，保证子项和等于 messages 父项。有图片时 messages 行额外给出图片数与估算 token，避免一张大图把字符估算拉爆后误判上下文膨胀。本地估算与 StepFun 精确计数的分层不变。
+- **`/context` OpenAI 家族 tokenizer 回退**：非 StepFun 渠道不再一律本地字符估算。openai 协议且模型名属于 OpenAI 家族（`gpt-*` / `chatgpt-*` / `o1|o3|o4*`）时，`/context` 懒加载 `gpt-tokenizer` 按模型对应 encoding（`o200k_base` / `cl100k_base`）本地计数，并在报告头标注 `OpenAI tokenizer 计数（本地近似）`与 encoding，明确区分于 StepFun 平台精确计数；非 OpenAI 模型名、Anthropic/Responses 协议、legacy encoding 继续回退本地结构估算。该路径不发网络请求，`ContextTokenCounts` 新增 `source` / `encoding` 字段。
+- **`/context` tokenizer 计数缓存**：同一份上下文重复查看 `/context` 时，StepFun tokenizer 的网络计数与 OpenAI 家族的 BPE 加载不再重复执行。缓存键由 provider / model / baseUrl / anonymous、system prompt、tools、messages 一起哈希决定，任一部分变化即失效；只缓存成功计数，失败仍回退本地估算并允许下次重试。
+- **联网搜索多 Key 与故障隔离**：`kimi`、`tavily`、`anysearch`、`doubao` 支持 `key + keys`，主 Key 失败后按顺序尝试备用 Key，每把 Key 独立冷却，不再让一把失效凭据拖住整个平台。健康状态升级为 `search-health-v2.json`，按端点与凭据 scope 隔离，阶跃 Step Plan 与标准 API 互不影响；瞬时 `429` 默认仅冷却 60 秒，真实额度、鉴权与订阅问题使用长冷却，冷却错误保留最近失败原因。
 - **出站代理支持**：进程启动时若存在 `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` 环境变量，全局 fetch 自动通过对应代理发送请求。此前 Node.js 内置 fetch 默认不读取代理环境变量，在需要代理的网络环境（代理网络、受限容器内的域名白名单代理等）下所有模型 API 请求直连失败（DNS 解析错误），agent 零工具调用即退出。未配置代理环境变量时网络行为不变。
 - **`read_media` 重复读取去重与已读媒体索引**：同一张图片文件被重复读取时，工具按源文件 sha256 与会话已读索引比对，命中只回文字引用（「与已读过的 media #N 逐字节相同」），不再重复交付视觉块，省 vision token 与上下文体积。每次成功交付的图自动登记进会话的 `media-log.md`（`~/.step-code/sessions/<工作目录>/media-log.md`，编号 `media #N`），模型可 grep 回看读过哪些图；压缩降级后的 `[image]` 占位符升级为带 stepref 句柄的形态（`[image stepref:<sha256>]`），可按内容寻址从附件存储找回原图。新增 `force` 参数跳过去重（压缩后遗忘等确需再看场景）。设计出处：何恺明团队 VISTA 论文（视觉 harness：无损视觉记忆 + 主动回看）在 CLI agent 场景的落地，2026-10-12。
 
@@ -21,6 +30,17 @@
 
 ### Fixed
 
+- **高负载下 bash 转后台仍可能切掉孙进程尾部输出**：进程退出后的排空空闲闸从 500ms 提高到 1000ms。此前全量测试中出现一次孙进程 tick 间隔被拖过 500ms，前台任务被提前结算，6 个 tick 只收 1 个。现在持续输出更容易被续等收全，硬上限仍为 5s；真正已空闲的命令最多多等 500ms。
+- **图片输入回顾后丢图或只取回摘要**：↑↓ 现在按当前会话的结构化历史取回输入，resume 后也会重建有效图片占位符，原图可直接重发；`/new` 不再回落到上一会话的旧编号。`/history`、双击 Esc 回退和 `/history N` 同样取回完整输入并恢复原图，不再把列表摘要或附件路径机器标记填进输入框。已经失效的占位符会明确阻止发送，附件文件丢失时也会提示重新贴图。
+- **外部 Agent 与前台命令的进程收束不完整**：Codex app-server 在正常完成、异常退出和用户中断后都会关闭 stdin 并清理进程树，结果等清理收束后再交付，避免高负载下残留进程与后续任务竞争资源。bash 前台命令按 Esc 中断时同步释放前台名额，不再让管理器一直显示任务仍在运行；中断后还会等 stdio 排空再结算，刚 echo 出的输出不再被立即快照丢掉。
+- **team 并发更新与收编中断恢复**：团队状态读写增加同进程队列与跨进程文件锁，初始化、worker 回调和依赖状态更新不再互相覆盖。收编分为准备、执行、确认三阶段，长验证在状态锁外运行，Git 合并与最终确认使用独立 `merge.lock` 串行执行；`merging` 防止迟到回调覆盖，进程中断后可按基准分支的实际包含关系恢复，任务级 verify 超时或取消会终止整棵进程树。
+- **team 状态写在 Windows 下被并发读打断**：`TeamStore.save` 的临时文件 rename 在目标 `state.json`被并发读取时可能返回 `EPERM/EBUSY/EACCES`，导致 `prepareMerge` 的 `merging` 标记没写进去、测试等待超时并产生未处理拒绝。现在 rename 按短退避重试（总跨度约 1.5 秒），只重试这类瞬时占用，其它错误立即抛出；重试次数与退避序列有专用回归覆盖。
+- **高负载下后台输出被过早截断**：进程退出后的 stdio 排空硬上限从 2 秒调整为 5 秒，持续输出仍按空闲窗口续等，但为 CI 与全量测试中的调度延迟保留余量；硬上限仍然有界，持续输出的孙进程不会让任务无限等待。
+- **高内存时重复压缩且兜底可能越压越大**：持续高内存不再每个工具回合都重复生成摘要，内存压力解除后才重新允许压缩；兜底压缩与正常压缩共用信息保留门槛，产物没有净收益时保留原历史。
+- **单文件诊断与自定义构建校验不完整**：单文件重启动现在会同时应用崩溃报告与堆快照参数；自定义构建输出名会写入对应的校验文件，不再误指向默认产物名。
+- **单文件版启动时误报堆上限不足**：重启动后的堆设置现在会在单文件运行时中正确生效，内存充足时不再启动即提示 OOM 风险；确实无法应用目标值时仍保留警告。
+- **图片点击预览异常缩小与误关闭**：宽图打开后不再比缩略图更模糊，卡片按图片内容收宽并居中，图片保持原始宽高比；工具栏间距与边框对齐修正，点击卡片内部不会误关，只有点击卡片外部才关闭。
+- **SEA 堆重启动保留原始 argv**：重启动进程插入 Node 诊断参数后，命令行解析仍使用启动前保存的完整 argv，避免 `doctor config` 等业务子命令被误当脚本路径而落到 TUI。`doctor`、`skill usage` 与其他 headless 命令现在都能正确分派。
 - **`task_wait` 单次等待封顶，不再无限期挂住回合**：等待后台任务终态此前没有自身超时，唯一兜底是后台任务的绝对超时（`[background].bash_task_timeout_s`）。命令让子进程永不退出时（例如通过 ssh 起了远端常驻进程，远端持有 channel 使 ssh 不返回），那条兜底链永不触发，`task_wait` 会一直阻塞到用户按 Esc 才停，实测最长一次挂住 24 分钟。现在单次等待默认 300 秒封顶（`timeout_s` 可调，上限 3600 秒），到点未到终态就返回一条「仍在运行」的进度快照，任务本身不中断，可继续查输出或再次等待。封顶与后台任务绝对超时是两条独立的链：后者决定任务何时被杀，前者只决定这次调用何时返回。超时返回标注为「仍在运行」而非完成或失败，避免把半截输出当成最终结果。
 - **服务端断连不再误报"操作被放弃"**：走 Anthropic 协议的渠道（如 water18-new）在服务端连接挂起或半开断连时，底层 undici 抛出的 `AbortError` 此前被当作用户中断处理，走「立刻停手、不重试」路径，表现为回合静默放弃、弹出 `This operation was aborted`、任务丢失，用户必须手动重发。现在区分「真用户中断」（signal 被主动置位）与「传输层中断」（服务端断连，cause 链带连接类网络 code 或 SDK 包装为 `APIConnectionError`）：传输层中断归入可重试，自动换连接重发，重试耗尽才报错。真用户中断行为不变（按 Esc 仍立即停止）。
 

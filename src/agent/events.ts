@@ -85,9 +85,10 @@ export type AgentEvent =
    * measuredLength=0 表示无已测量前缀（如 resume 尚未往返），UI 对全部消息做估算。
    * 省略时 UI 退化为「只显示 totalTokens、不叠加尾部」的旧行为。
    * billedDelta：本轮请求的计费 token 增量（input + output；input_tokens 本身已排除缓存命中部分）。
+   * outputTokens：服务端真实输出的 token 数，供活动行区分「已产出」与「字符估算」。
    * usage 携带；压缩后的纯估算事件不带（无增量可计）。供子 agent 运行器逐轮累计成本。
    */
-  | { type: 'usage'; totalTokens: number; measuredLength?: number; billedDelta?: number }
+  | { type: 'usage'; totalTokens: number; measuredLength?: number; billedDelta?: number; outputTokens?: number }
   /** cause：原始错误对象（内部元数据，UI 不消费），供子 agent 运行器识别 429 做重排队判定。 */
   | { type: 'error'; message: string; cause?: unknown };
 

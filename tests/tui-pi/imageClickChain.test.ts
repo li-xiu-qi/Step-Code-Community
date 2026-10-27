@@ -142,6 +142,8 @@ describe('图片点击预览链路（真 PiChat 进程内）', () => {
     await tick();
     const handle = (chat as unknown as { imagePreviewHandle: unknown }).imagePreviewHandle;
     expect(handle).not.toBeNull();
+    const overlay = (chat as unknown as { imagePreviewOverlay: { render: (width: number) => string[] } }).imagePreviewOverlay;
+    expect(overlay.render(100)).toHaveLength(40); // 真实 render 使用 FakeTerminal 的视口高度
     expect(term.allOutput()).toContain('适配'); // 浮层工具栏真的画出来了
   }, 20000);
 

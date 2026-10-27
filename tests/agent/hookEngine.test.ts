@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { HookConfigEntry } from '../../src/config/config.js';
-import { HookEngine } from '../../src/agent/hooks/engine.js';
+import { composeLoopHooks, HookEngine } from '../../src/agent/hooks/engine.js';
 
 /**
  * hook 命令用 node 小脚本写临时文件的方式做（避免 bash 依赖）。
@@ -157,6 +157,50 @@ process.stdin.on('end', () => { fs.writeFileSync(process.argv[2], d); process.ex
     // 无标识事件（Stop 不传 subject）：带 matcher 的 hook 不触发
     await engine.run('Stop', {});
     expect(existsSync(m2)).toBe(false);
+  });
+});
+
+describe('HookEngine 取消', () => {
+  it('PreToolUse 被 abort 后不再调用基础授权', async () => {
+    const script = writeScript('long-auth.js', 'setInterval(() => {}, 1000);');
+    const { engine } = makeEngine([hook({ event: 'PreToolUse', command: cmd(script), timeout: 60 })]);
+    const controller = new AbortController();
+    let baseCalls = 0;
+    const hooks = composeLoopHooks(engine, {
+      authorizeToolCall: () => {
+        baseCalls += 1;
+        return { decision: 'allow' };
+      },
+    });
+    const timer = setTimeout(() => controller.abort(), 100);
+    try {
+      const result = await hooks.authorizeToolCall({
+        id: 'call-1',
+        name: 'bash',
+        input: { command: 'sleep 5' },
+        signal: controller.signal,
+      });
+      expect(result).toEqual({ decision: 'allow' });
+      expect(baseCalls).toBe(0);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  it('abort 会杀掉长 hook，不等待自身 timeout', async () => {
+    const script = writeScript('long.js', 'setInterval(() => {}, 1000);');
+    const { engine, notices } = makeEngine([hook({ event: 'PreToolUse', command: cmd(script), timeout: 60 })]);
+    const controller = new AbortController();
+    const started = Date.now();
+    const timer = setTimeout(() => controller.abort(), 100);
+    try {
+      const result = await engine.run('PreToolUse', {}, 'bash', controller.signal);
+      expect(result.blocked).toBe(false);
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(notices.some((n) => n.includes('timeout'))).toBe(false);
+    } finally {
+      clearTimeout(timer);
+    }
   });
 });
 

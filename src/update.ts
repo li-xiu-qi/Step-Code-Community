@@ -433,7 +433,8 @@ export async function smokeTest(
     return { ok: false, message: `新版冒烟测试失败（exit ${result.code ?? 'spawn error'}）：${result.stderr.trim() || result.stdout.trim() || '无输出'}` };
   }
   const firstLine = result.stdout.trim().split('\n')[0] ?? '';
-  const reported = normalizeReleaseVersion(firstLine);
+  const firstToken = firstLine.split(/\s+/u)[0] ?? '';
+  const reported = normalizeReleaseVersion(firstToken);
   const expected = normalizeReleaseVersion(expectedVersion);
   if (reported === null || expected === null || reported !== expected) {
     return { ok: false, message: `新版版本号不符（输出 ${firstLine.slice(0, 80) || '(空)'}，期望 ${expectedVersion}）` };

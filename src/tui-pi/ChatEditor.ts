@@ -278,9 +278,9 @@ export class ChatEditor extends Editor {
     if (matchesKey(data, 'ctrl+c')) {
       if (this.onCtrlC?.() === true) return;
     }
-    // alt+v 放在 escape 判定之后：legacy 下二者的字节序列都以 \x1b 开头，但 pi-tui 只把
-    // 单独到达的 \x1b 认作 escape，`\x1bv` 直接解析为 alt+v，两条判定互不干扰（有实测）。
-    if (matchesKey(data, 'alt+v')) {
+    // Windows 原生终端链可能在 Kitty 协商成功后仍交付 legacy `ESC+v`。pi-tui 在该模式下
+    // 只接受 CSI-u / modifyOtherKeys，因此这里显式保留 legacy 序列；单独的 ESC 仍走上方判定。
+    if (data === '\x1bv' || matchesKey(data, 'alt+v')) {
       if (this.onAltV?.() === true) return;
     }
     if (matchesKey(data, 'ctrl+b')) {

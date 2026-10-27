@@ -178,8 +178,8 @@ export const spawnAgentTool: ToolDef<z.infer<typeof schema>> = {
         return fail('当前回合已中断，未派生后台子 agent。');
       }
       const bgCtrl = new AbortController();
-      const run = ctx
-        .runSubagent({
+      const run = () => ctx
+        .runSubagent!({
           subagentType,
           prompt,
           depth: ctx.depth ?? 0,
@@ -208,6 +208,8 @@ export const spawnAgentTool: ToolDef<z.infer<typeof schema>> = {
         );
         return ok(`已在后台派生子 agent（task_id=${id}）。用 task_output 查询结果。`);
       } catch (e) {
+        // 兼容旧 BackgroundManager 或注册后异常：不让已创建的 Promise 脱离管理继续运行。
+        bgCtrl.abort();
         return fail((e as Error).message);
       }
     }

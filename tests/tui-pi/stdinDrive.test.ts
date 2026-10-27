@@ -12,7 +12,7 @@
  * 进程存活。依赖 dist/ 已构建，未构建则跳过（与 firstFrameSmoke 同策略）。
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, existsSync } from 'node:fs';
+import { mkdtempSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -69,12 +69,67 @@ async function driveApp(inject: string): Promise<{ bytes: number; delta: number;
   return { bytes, delta, alive };
 }
 
+async function driveMouseApp(): Promise<{ bytes: number; alive: boolean; log: string }> {
+  const home = mkdtempSync(join(tmpdir(), 'step-mouse-home-'));
+  mkdirSync(join(home, '.step-code'), { recursive: true });
+  const env = { ...process.env };
+  delete env['NODE_ENV'];
+  delete env['VITEST'];
+  delete env['VITEST_WORKER_ID'];
+  // 鼠标诊断写入隔离 HOME，既避免读取真实用户日志，也让每次断言只对应本次注入。
+  env['HOME'] = home;
+  env['USERPROFILE'] = home;
+  env['STEP_CODE_DEBUG_MOUSE'] = '1';
+  // 隔离 HOME 没有真实配置；提供仅用于跳过首次配置向导的伪 key，本测试不会发模型请求。
+  env['STEP_CODE_API_KEY'] = 'stdin-drive-test-key';
+  env['STEP_CODE_DIAG_DIR'] = mkdtempSync(join(tmpdir(), 'step-diag-'));
+  env['STEP_CODE_MAX_HEAP_MB'] = '512';
+
+  const child = spawn(process.execPath, [entry], { cwd: repoRoot, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let bytes = 0;
+  let exited = false;
+  const onData = (chunk: Buffer): void => { bytes += chunk.length; };
+  child.stdout.on('data', onData);
+  child.stderr.on('data', onData);
+  child.once('exit', () => { exited = true; });
+  await new Promise<void>((resolve) => {
+    const t = setTimeout(resolve, 8000);
+    const iv = setInterval(() => {
+      if (bytes > 200 || exited) {
+        clearInterval(iv);
+        clearTimeout(t);
+        resolve();
+      }
+    }, 50);
+  });
+
+  child.stdin!.write(SGR_PRESS);
+  const logPath = join(home, '.step-code', 'debug-mouse.log');
+  let log = '';
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline && !exited) {
+    if (existsSync(logPath)) {
+      log = readFileSync(logPath, 'utf8');
+      if (log.includes('tap=')) break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  const alive = !exited;
+  if (!exited) {
+    child.kill();
+    await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  }
+  return { bytes, alive, log };
+}
+
 describe.skipIf(!hasDist)('stdin 驱动 TUI（输入链在线）', () => {
-  it('注入 SGR 鼠标 press：有响应帧且进程存活', async () => {
-    const r = await driveApp(SGR_PRESS);
+  it('注入 SGR 鼠标 press：全局路由收到事件，进程存活', async () => {
+    const r = await driveMouseApp();
     expect(r.bytes).toBeGreaterThan(200); // 首帧画出来了
-    expect(r.delta).toBeGreaterThan(0); // 注入后有响应（输入链没断）
-    expect(r.alive).toBe(true); // 没被注入打崩
+    // 空白区域点击可以合法地不重绘，也不会进入 ChatEditor，不能用画面增量证明输入链。
+    // tap 日志来自 PiChat 的全局鼠标路由，证明真实 stdin 已到达应用层。
+    expect(r.log).toContain('tap=');
+    expect(r.alive).toBe(true);
   }, 20000);
 
   it('注入普通字符（非鼠标）：同样有响应、进程存活', async () => {

@@ -72,6 +72,9 @@ import { configureLogger, logError } from './utils/logger.js';
  * 反而不会被恢复，终端照样卡死。
  */
 let activeChat: { emergencyStop(): void } | undefined;
+/** 当前非交互后台管理器与 MCP：早期信号也需要走同一套清理，不只在交互分支可用。 */
+let activeBackground: BackgroundManager | undefined;
+let activeMcpManager: McpManager | undefined;
 /**
  * 紧急 handler 的安装闸门。runApp 当前只被 cli.ts 调一次，所以今天不会累加，但未强制的
  * 假设不该依赖运气：注册到第 11 个会触发 MaxListenersExceededWarning，而交互 TUI 独占
@@ -120,6 +123,9 @@ for (const [sig, code] of [['SIGHUP', 129], ['SIGTERM', 143]] as const) {
     } catch {
       // 静默：取证失败不阻断退出
     }
+    try { activeMcpManager?.killAllSync(); } catch { /* 继续清理后台与终端 */ }
+    try { activeBackground?.shutdown(); } catch { /* 继续恢复终端 */ }
+    try { activeChat?.emergencyStop(); } catch { /* 退出不被清理异常阻断 */ }
     process.exit(code);
   });
 }
@@ -454,7 +460,7 @@ if (opts.acp === true) {
   configureLogger({ mode: 'headless' });
   const { startAcpServer } = await import('./acp/server.js');
   const { composeAcpRuntime } = await import('./acp/compose.js');
-  // 注入会话持久化：开启 session/list、session/resume、session/set_config_option。
+  // 注入会话持久化：开启 session/list、session/resume、session/load、session/delete、session/fork。
   const acpStore = new SessionStore();
   // skill 注册表 + MCP 接入（工作区 cwd 相对的 .step-code/skills 与 ~/.step-code/mcp.json，
   // HOME 可被驱动方改写到隔离工作区）。不注入则模型看不到领域 skill、MCP 工具不可发现。
@@ -543,6 +549,7 @@ ctx.fileGuard = fileGuard;
 
 // MCP 接入：读 ~/.step-code/mcp.json 拿到 server 配置（仅解析，连接不阻塞启动）。
 const mcpManager = new McpManager();
+activeMcpManager = mcpManager;
 let mcpServerConfigs: Record<string, McpServerConfig> = {};
 try {
   const mcpPath = join(homedir(), '.step-code', 'mcp.json');
@@ -982,9 +989,11 @@ async function runPrint(prompt: string): Promise<void> {
       settledNotes.push(buildSettleMessage(task, { startsPromptTurn: false }));
     },
   });
-  // resume 对账（恢复流程第 4 步）：磁盘 running 无活进程 → lost；终态未送达 → 补投。
-  // 通知注入方式与本入口的消息提交方式一致：直接进 session.messages，本轮模型即可见。
-  for (const task of background.reconcile(resumeDelivered).redeliver) {
+  activeBackground = background;
+  try {
+    // resume 对账（恢复流程第 4 步）：磁盘 running 无活进程 → lost；终态未送达 → 补投。
+    // 通知注入方式与本入口的消息提交方式一致：直接进 session.messages，本轮模型即可见。
+    for (const task of background.reconcile(resumeDelivered).redeliver) {
     const msg = buildSettleMessage(task, { startsPromptTurn: false });
     session.messages.push(msg);
     try {
@@ -1184,6 +1193,11 @@ async function runPrint(prompt: string): Promise<void> {
   } else {
     process.stderr.write(`${resumeHintText(session.id)}\n`);
   }
+  } finally {
+    // text、stream-json、json 以及异常/提前 return 都经过这里，避免无头进程被后台子进程拖住。
+    background.shutdown();
+    if (activeBackground === background) activeBackground = undefined;
+  }
 }
 
 /**
@@ -1323,6 +1337,7 @@ if (opts.reflect === true) {
     } catch {
       // best-effort：杀进程失败不阻断终端恢复
     }
+    activeBackground?.shutdown();
     activeChat?.emergencyStop();
     process.exit(code);
   };

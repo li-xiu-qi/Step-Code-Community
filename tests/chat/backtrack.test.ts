@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { stored, type StoredMessage } from '../../src/agent/message.js';
 import { computeBacktrack, extractUserText, truncateItemsAtLastUser } from '../../src/chat/backtrack.js';
 import type { DisplayItem } from '../../src/chat/types.js';
+import { collectUndoTurns } from '../../src/tui-pi/commandText.js';
 
 describe('extractUserText 抽回用户文本', () => {
   it('纯字符串 content 原样返回', () => {
@@ -16,6 +17,7 @@ describe('extractUserText 抽回用户文本', () => {
         content: [
           { type: 'text', text: '看这张图' },
           { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'xxx' } },
+          { type: 'text', text: 'Attached image file: C:/x/a.png (read-only session file; open it with read_media)' },
         ],
       },
       { kind: 'user' },
@@ -29,6 +31,16 @@ describe('extractUserText 抽回用户文本', () => {
       { kind: 'user' },
     );
     expect(extractUserText(msg)).toBe('');
+  });
+});
+
+describe('collectUndoTurns 历史列表', () => {
+  it('label 可以截断展示，但 message 保留完整原输入供 Tab 取回', () => {
+    const longInput = '完整输入'.repeat(30);
+    const msg = stored({ role: 'user', content: longInput }, { kind: 'user' });
+    const [turn] = collectUndoTurns([msg]);
+    expect(turn!.label).toHaveLength(46);
+    expect(turn!.message.message.content).toBe(longInput);
   });
 });
 

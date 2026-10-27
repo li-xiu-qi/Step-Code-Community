@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { z } from 'zod';
-import { fail, ok, type ToolContext, type ToolDef, type ToolResult } from './types.js';
+import { fail, failWithCode, ok, type ToolContext, type ToolDef, type ToolResult } from './types.js';
 import { resolveShell, winPathToWsl, rewriteNulRedirect, type ResolvedShell } from './shellResolve.js';
 import { createOutputCollector, renderOutputNotes, type OutputSnapshot } from './bashOutput.js';
 import { truncateMiddle } from '../agent/toolResultLimit.js';
@@ -197,11 +197,14 @@ function runForeground(
     const onAbort = (): void => {
       // 已转后台的任务独立于回合存活：中断只杀还在前台的进程
       if (taskId !== undefined && ctx.background?.isDetached(taskId) === true) return;
+      // Esc 也是前台任务终态：先结算管理器，释放 activeCount 与前台等待方，再清理进程监听。
+      if (taskId !== undefined) ctx.background?.settleForeground(taskId, null, '用户中断');
+      // 不在这里 finish：进程刚被杀，管道里可能还有中断前写出的输出没被读走。
+      // 立即快照会把刚 echo 的输出丢掉（实测 Windows 高负载下 data 事件还没到）。
+      // 改为标记中断、杀进程、武装排空窗口，等 stdout/stderr end 或 idle 兜底后再结算。
+      aborted = true;
       terminateProcTree(proc);
-      // 中断也要交出已收集的输出并标注原因：只说「已终止」却不给输出，
-      // 模型不知道该中断前跑出了什么。状态后缀进输出尾部，与正常退出的退出码标注对称。
-      const interrupted = renderInterrupted(collector.snapshot(), canDelegate);
-      finish(fail(interrupted));
+      drain.open();
     };
     ctx.signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -211,6 +214,7 @@ function runForeground(
     };
     let stdoutEnded = false;
     let stderrEnded = false;
+    let aborted = false;
     let exitCode: number | null = null;
 
     const onStdoutEnd = (): void => {
@@ -245,21 +249,31 @@ function runForeground(
       maybeFinish();
       drain.open();
     };
-    /** 等 exit/stdout end/stderr end 三者齐了再 snapshot：避免管道被孙进程持有时永远等不到 close。 */
+    /** 等 exit（或中断兜底）+ stdout end + stderr end 齐了再 snapshot：避免管道被孙进程持有时永远等不到 close。 */
     const maybeFinish = (): void => {
-      if (exitCode === null || !stdoutEnded || !stderrEnded) return;
+      if (!stdoutEnded || !stderrEnded) return;
+      // 中断路径下 exit 事件可能还没到（或压根不来），只要排空窗口已兜底就允许结算；
+      // 正常路径仍坚持 exit 先到，避免把「还没退出」当成「已退出」汇报。
+      if (exitCode === null && !aborted) return;
       if (settled) return;
       // 走到这里说明已排空（end 自然到达或窗口到点），摘掉窗口定时器避免它随后误触发
       drain.clear();
       if (taskId !== undefined) ctx.background?.settleForeground(taskId, exitCode);
-      if (ctx.signal?.aborted) {
-        finish(fail('用户中断，命令已终止。'));
+      if (ctx.signal?.aborted || aborted) {
+        // 中断也要交出已收集的输出并标注原因：只说「已终止」却不给输出，
+        // 模型不知道该中断前跑出了什么。状态后缀进输出尾部，与正常退出的退出码标注对称。
+        finish(fail(renderInterrupted(collector.snapshot(), canDelegate)));
         return;
       }
       const text = truncateOutput(collector.snapshot(), canDelegate);
       const code = exitCode ?? 0;
       if (code !== 0) {
-        finish(fail(`${text}\n\n[退出码：${code}]`));
+        // 非零退出：按 bash 约定填 errorCode（126=权限拒绝, 127=命令不存在），
+        // 供 runTurn 的分类提示使用。其他退出码不填，由 stderr 模式匹配兜底。
+        const errorCode = code === 126 ? 'PERMISSION_DENIED' : code === 127 ? 'COMMAND_NOT_FOUND' : undefined;
+        finish(errorCode !== undefined
+          ? failWithCode(`${text}\n\n[退出码：${code}]`, errorCode)
+          : fail(`${text}\n\n[退出码：${code}]`));
       } else {
         finish(ok(text === '' ? '[命令执行完毕，无输出]' : text));
       }

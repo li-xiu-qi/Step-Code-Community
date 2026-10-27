@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { BackgroundManager, type BackgroundTask } from '../../src/agent/background/manager.js';
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -66,6 +66,39 @@ describe('BackgroundManager onSettle', () => {
     await sleep(100); // 让两个 promise 任务走到终态，避免悬挂
   });
 
+  it('工厂任务先预留名额再启动，拒绝时不产生孤立任务', async () => {
+    const mgr = new BackgroundManager(1);
+    const blocker = mgr.startTask('占位', new Promise<{ output: string; ok: boolean }>(() => {}));
+    let starts = 0;
+    expect(() => mgr.startTask('拒绝', () => {
+      starts += 1;
+      return Promise.resolve({ output: '不应启动', ok: true });
+    })).toThrow('上限');
+    expect(starts).toBe(0);
+    mgr.stop(blocker);
+    const id = mgr.startTask('占位结束后启动', () => {
+      starts += 1;
+      return Promise.resolve({ output: 'done', ok: true });
+    });
+    await waitUntil(() => mgr.get(id)?.status === 'completed');
+    expect(starts).toBe(1);
+  });
+
+  it('前台任务终态释放输出快照闭包', () => {
+    const mgr = new BackgroundManager();
+    const retained = { text: 'large output' };
+    const id = mgr.registerForeground(
+      '前台',
+      {} as ChildProcess,
+      () => retained.text,
+      () => ({ outputComplete: true }),
+    );
+    mgr.settleForeground(id, 0);
+    const internal = (mgr as unknown as { tasks: Map<string, { getPartialSnapshot?: unknown }> }).tasks.get(id);
+    expect(internal?.getPartialSnapshot).toBeUndefined();
+    expect('getPartialSnapshot' in mgr.get(id)!).toBe(false);
+  });
+
   it('任务完成时触发 onSettle（completed），带输出尾部', async () => {
     const settled: BackgroundTask[] = [];
     const mgr = new BackgroundManager(10, { onSettle: (t) => settled.push(t) });
@@ -93,6 +126,21 @@ describe('BackgroundManager onSettle', () => {
     expect(mgr.stop(id)).toBe(true);
     expect(settled).toHaveLength(1);
     expect(settled[0]!.status).toBe('killed');
+  });
+
+  it('stop 与超时一样在宽限期后补 SIGKILL', async () => {
+    vi.useFakeTimers();
+    try {
+      const signals: NodeJS.Signals[] = [];
+      const mgr = new BackgroundManager(10, { killProc: (_proc, signal) => { signals.push(signal); } });
+      const id = mgr.startTask('async·忽略终止', new Promise<{ output: string; ok: boolean }>(() => {}), undefined, { kind: 'subagent' });
+      expect(mgr.stop(id)).toBe(true);
+      expect(signals).toEqual(['SIGTERM']);
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('去重：同一任务终态后 stop 不再触发，onSettle 只发一次', async () => {

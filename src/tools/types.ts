@@ -50,6 +50,8 @@ export interface ToolContext {
   goal?: import('../agent/goal/mode.js').GoalMode;
   /** team 团队模式状态（组合根注入）。缺失表示当前上下文不支持 team。 */
   team?: import('../agent/team/mode.js').TeamMode;
+  /** team worker 的任务身份（内部线程化字段）；用于派生邮箱发件人，主协调者缺省。 */
+  teamMissionId?: string;
   /** cron 调度器（组合根注入，定时任务）。缺失表示当前上下文不支持定时任务。 */
   cron?: import('../agent/cron/scheduler.js').CronScheduler;
   /**
@@ -96,6 +98,11 @@ export interface ToolContext {
   countVideosInContext?: () => number;
   /** git 自动提交配置（来自 [git] auto_commit）。缺省视为 undefined（不启用）。 */
   gitConfig?: { autoCommit?: boolean };
+  /**
+   * REPL 等受控嵌套调用入口，由 runTurn 按当前工具调用注入。
+   * 白名单、权限 hooks 与结果后处理都在该入口内重走；缺失时工具不得直接绕过它调 executeTool。
+   */
+  executeNestedTool?(name: string, input: unknown): Promise<ToolResult>;
 }
 
 /** 工具结果附带的图片载荷（如 read_media 读图），回灌时内嵌进 tool_result 的 content 块数组。 */

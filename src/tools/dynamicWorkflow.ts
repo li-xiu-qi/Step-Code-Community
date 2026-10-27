@@ -48,7 +48,7 @@ const schema = z.object({
   run_in_background: z
     .boolean()
     .optional()
-    .describe('后台异步执行：立即返回 task_id，终态自动注入通知，不阻塞主会话。v1 限制：后台编排被 task_stop 时只标记 killed，不真正 abort 执行中的子 agent。'),
+    .describe('后台异步执行：立即返回 task_id，终态自动注入通知，不阻塞主会话；task_stop 会请求中断编排及其子 agent。'),
   resume_from_run_id: z
     .string()
     .optional()
@@ -112,7 +112,7 @@ export const dynamicWorkflowTool: ToolDef<z.infer<typeof schema>> = {
     'save_as 把本次 script 存为命名脚本（description 写成首行注释，列表按「名字 — 描述」展示），之后用 name 复用；' +
     '查看已存脚本：列 <cwd>/.step-code/workflows/ 目录，或不带参数调用本工具。' +
     '每次运行脚本自动存档并在结果返回 script_path：失败后编辑该文件用 script_path 重跑（不重发全文），与 resume_from_run_id（已成功子任务走缓存）可叠加。' +
-    'run_in_background=true 后台异步（立即返回 task_id，终态自动通知；v1 限制：task_stop 只标记 killed，不真正 abort 执行中的子 agent）。',
+    'run_in_background=true 后台异步（立即返回 task_id，终态自动通知；task_stop 会请求中断编排及其子 agent）。',
   schema,
   async execute(input, ctx) {
     if (ctx.runSubagent === undefined) {
@@ -176,6 +176,12 @@ export const dynamicWorkflowTool: ToolDef<z.infer<typeof schema>> = {
       }
     }
 
+    if (input.run_in_background === true && ctx.signal?.aborted === true) {
+      return fail('当前回合已中断，未启动后台 dynamic_workflow。');
+    }
+    // 后台 workflow 使用独立取消源：task_stop/超时只取消它，不把它绑到父回合 signal。
+    const backgroundController = input.run_in_background === true ? new AbortController() : undefined;
+    const workflowSignal = backgroundController?.signal ?? ctx.signal;
     // 包 {output, ok} promise：前台直接 await，后台交 startTask（同 spawn_agent 后台模式）
     const run = async (): Promise<{ output: string; ok: boolean }> => {
       try {
@@ -186,7 +192,8 @@ export const dynamicWorkflowTool: ToolDef<z.infer<typeof schema>> = {
           resumeFromRunId: input.resume_from_run_id,
           runSubagent: ctx.runSubagent!,
           maxConcurrent: ctx.subagentMaxConcurrent ?? 4,
-          signal: ctx.signal,
+          depth: ctx.depth ?? 0,
+          signal: workflowSignal,
           cwd: ctx.cwd,
           onWorkflowStep: ctx.onWorkflowStep,
         });
@@ -205,12 +212,16 @@ export const dynamicWorkflowTool: ToolDef<z.infer<typeof schema>> = {
         return fail('当前上下文不支持后台任务。');
       }
       try {
-        const id = ctx.background.startTask(`dynamic_workflow·${input.description ?? input.name ?? '编排'}`, run(), undefined, { kind: 'workflow' });
-        return ok(
-          `已在后台启动 dynamic_workflow（task_id=${id}）。终态会自动收到通知，也可用 task_output 查询。` +
-            `注意：task_stop 只标记 killed，不会真正中断已在运行的子 agent。`,
+        const id = ctx.background.startTask(
+          `dynamic_workflow·${input.description ?? input.name ?? '编排'}`,
+          run,
+          undefined,
+          { kind: 'workflow' },
+          { onStop: () => backgroundController?.abort() },
         );
+        return ok(`已在后台启动 dynamic_workflow（task_id=${id}）。终态会自动收到通知，也可用 task_output 查询；task_stop 会请求中断。`);
       } catch (e) {
+        backgroundController?.abort();
         return fail((e as Error).message);
       }
     }

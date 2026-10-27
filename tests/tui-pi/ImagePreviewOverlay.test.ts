@@ -3,6 +3,7 @@
  * 不验证 sixel 画面（那要真机），钉住可离线验证的交互逻辑与渲染结构。
  */
 import { describe, expect, it } from 'vitest';
+import { visibleWidth } from '@earendil-works/pi-tui';
 import type { DecodedImage } from '../../src/tui-pi/imageBlock.js';
 import { ImagePreviewOverlay } from '../../src/tui-pi/ImagePreviewOverlay.js';
 import { parseSGRMouse } from '../../src/tui-pi/mouseEvents.js';
@@ -99,7 +100,7 @@ describe('ImagePreviewOverlay 鼠标路由', () => {
     // 工具栏行直接按内容定位（卡片行序：上边框/空/图区/空/工具栏/原图行/下边框）
     const toolbarLine = lines.find((l) => l.includes('[适配]'))!;
     const toolbarRow = lines.indexOf(toolbarLine);
-    const col = toolbarLine.indexOf('[适配]');
+    const col = visibleWidth(toolbarLine.slice(0, toolbarLine.indexOf('[适配]')));
     expect(col).toBeGreaterThanOrEqual(0);
     overlay.handleInput(`\x1b[<0;${col + 1};${toolbarRow + 1}M`);
     // 归 0 后再放大才有效——用 + 验证：0 态按 + 变 1 档
@@ -109,13 +110,23 @@ describe('ImagePreviewOverlay 鼠标路由', () => {
     expect(zoomed).not.toBe(plain); // 说明点击后确实回到了可再放大的 0 态
   });
 
-  it('点击非工具栏行 = 点卡片外：关闭', () => {
+  it('点击卡片外：关闭', () => {
     const { overlay, closed } = makeOverlay();
     overlay.renderAt(100, 40);
-    // 第 0 行（补头空行，肯定不在工具栏）
-    overlay.handleInput('\x1b[<0;5;1M'); // press
-    overlay.handleInput('\x1b[<0;5;1m'); // release 同位置 = 点击
+    // 第 0 列始终在卡片左边界之外，不受图片高度与垂直居中影响。
+    overlay.handleInput('\x1b[<0;1;1M');
+    overlay.handleInput('\x1b[<0;1;1m');
     expect(closed()).toBe(true);
+  });
+
+  it('点击卡片内部不关闭', () => {
+    const { overlay, closed } = makeOverlay();
+    const lines = overlay.renderAt(100, 40);
+    const row = lines.findIndex((l) => l.includes('╭'));
+    const col = lines[row]!.indexOf('╭') + 1; // 上边框内侧，0-based
+    overlay.handleInput(`\x1b[<0;${col + 1};${row + 1}M`);
+    overlay.handleInput(`\x1b[<0;${col + 1};${row + 1}m`);
+    expect(closed()).toBe(false);
   });
 
   it('滚轮上下平移（zoom>0）：画面变化', () => {
@@ -154,6 +165,36 @@ describe('ImagePreviewOverlay 渲染结构', () => {
     for (const label of ['[适配]', '[100%]', '[+]', '[-]', '[←]', '[↑]', '[↓]', '[→]', '[Esc]']) {
       expect(joined).toContain(label);
     }
+  });
+
+  it('宽图适配使用实际可用像素宽度，不在浮层里二次缩小', () => {
+    const previous = process.env.STEP_CODE_IMAGE_PROTOCOL;
+    process.env.STEP_CODE_IMAGE_PROTOCOL = 'sixel';
+    try {
+      const { overlay } = makeOverlay(gradient(999, 366));
+      const lines = overlay.renderAt(100, 40);
+      const sequence = lines.find((l) => l.includes('\x1bP'));
+      expect(sequence).toBeDefined();
+      const raster = /"1;1;(\d+);(\d+)/.exec(sequence!);
+      expect(raster).not.toBeNull();
+      expect(Number(raster![1])).toBe(819); // 91 格 × 9px，无额外两列损耗
+    } finally {
+      if (previous === undefined) delete process.env.STEP_CODE_IMAGE_PROTOCOL;
+      else process.env.STEP_CODE_IMAGE_PROTOCOL = previous;
+    }
+  });
+
+  it('卡片按图片内容收宽并居中，不让空白占据预览', () => {
+    const { overlay } = makeOverlay(gradient(834, 492));
+    const lines = overlay.renderAt(137, 33);
+    const top = lines.find((l) => l.includes('╭'))!;
+    expect(top.trimStart()).toHaveLength(89); // 85 格图片 + 4 格边框与内边距
+    expect(top.indexOf('╭')).toBe(24); // (137 - 89) / 2
+    expect(lines.indexOf(top)).toBe(1); // 31 行卡片在 33 行视口中垂直居中
+    expect(lines[lines.indexOf(top) + 1]).toContain('│'); // 空白行也保留完整卡片边框
+    const toolbarLine = lines.find((l) => l.includes('[适配]'))!;
+    expect(toolbarLine).toContain('[适配] [100%]');
+    expect(visibleWidth(toolbarLine)).toBe(visibleWidth(top)); // 中文按钮不能把右边框顶出卡片
   });
 
   it('parseSGRMouse 与浮层路由对得上（工具栏点击用的序列格式）', () => {
@@ -207,7 +248,7 @@ describe('ImagePreviewOverlay 打开原图', () => {
     const lines = overlay.renderAt(100, 40);
     const toolbarLine = lines.find((l) => l.includes('[原图]'))!;
     const toolbarRow = lines.indexOf(toolbarLine);
-    const col = toolbarLine.indexOf('[原图]');
+    const col = visibleWidth(toolbarLine.slice(0, toolbarLine.indexOf('[原图]')));
     overlay.handleInput(`\x1b[<0;${col + 1};${toolbarRow + 1}M`); // press 工具栏行
     overlay.handleInput(`\x1b[<0;${col + 1};${toolbarRow + 1}m`); // release 同位置
     expect(opened()).toBe(1);

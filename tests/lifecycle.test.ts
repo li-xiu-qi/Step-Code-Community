@@ -93,7 +93,9 @@ describe('beginLifecycle / recordChildExit', () => {
     expect(prev).toEqual({ pid: DEAD_PID, ts: '2026-10-06T08:00:00Z' });
     const recs = readAll(dir);
     expect(recs.some((r) => r.ev === 'start' && r.pid === process.pid)).toBe(true);
-    expect(recs.some((r) => r.ev === 'prev-ungraceful' && r.code === DEAD_PID)).toBe(true);
+    // 注意字段名是 deadPid 不是 code：e24390c3 给 prev-ungraceful 做了字段正名，
+    // 这条断言当时没同步改，导致它从那以后一直失败（code 只用于 exit 记录的退出码）。
+    expect(recs.some((r) => r.ev === 'prev-ungraceful' && r.deadPid === DEAD_PID)).toBe(true);
     expect(existsSync(ungracefulMarkerFile(dir))).toBe(true);
     // 标记可消费且只提示一次
     expect(consumeUngracefulMarker(dir)).toEqual({ pid: DEAD_PID, ts: '2026-10-06T08:00:00Z' });

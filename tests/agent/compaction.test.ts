@@ -894,7 +894,7 @@ describe('fullCompact 闸门层失败的重试策略（2026-08-13 修复）', ()
     expect(streamParams()).toHaveLength(3);
   });
 
-  it('3 次过短且候选是噪音短串（<50 token）→ 仍放弃压缩', async () => {
+  it('3 次过短且候选是噪音短串（<50 token）→ 兜底截断压缩（不再放弃）', async () => {
     const longText = '用户提了一个很长的需求，需要仔细讨论很多细节，包括架构选型、边界条件与测试策略。';
     const msgs: StoredMessage[] = [
       stored({ role: 'user', content: longText.repeat(120) }, { kind: 'user' }),
@@ -911,7 +911,52 @@ describe('fullCompact 闸门层失败的重试策略（2026-08-13 修复）', ()
       { textChunks: [], finalContent: [textBlock('嗯')] },
     ]);
     const out = await fullCompact(provider as never, msgs, 2);
-    // 无降级 → 无 compaction_summary（原样返回）
-    expect(out.some((sm) => sm.origin.kind === 'compaction_summary')).toBe(false);
+    // 2026-10-20 变更：不再放弃压缩，启用兜底截断。生成 compaction_summary（兜底版）。
+    const summary = out.find((sm) => sm.origin.kind === 'compaction_summary');
+    expect(summary).toBeDefined();
+    // 兜底摘要包含确定性提取的痕迹
+    const text = typeof summary!.message.content === 'string' ? summary!.message.content : '';
+    expect(text).toContain('兜底截断');
+    // 消息数应减少（旧消息被替换为摘要）
+    expect(out.length).toBeLessThan(msgs.length);
+  });
+
+  it('兜底压缩同样遵守保真净收益：原话占比过高时退回纯兜底摘要', async () => {
+    const { provider } = makeFakeProvider([
+      { textChunks: [], finalContent: [textBlock('短')] },
+      { textChunks: [], finalContent: [textBlock('短')] },
+      { textChunks: [], finalContent: [textBlock('短')] },
+    ]);
+    const msgs: StoredMessage[] = [
+      stored({ role: 'user', content: `长请求 ${'内容'.repeat(200)}` }, { kind: 'user' }),
+      stored({ role: 'assistant', content: [textBlock('好')] }, { kind: 'assistant' }),
+      stored({ role: 'user', content: `另一请求 ${'细节'.repeat(200)}` }, { kind: 'user' }),
+      stored({ role: 'assistant', content: [textBlock('嗯')] }, { kind: 'assistant' }),
+      stored({ role: 'user', content: '最近1' }, { kind: 'user' }),
+      stored({ role: 'assistant', content: [textBlock('最近2')] }, { kind: 'assistant' }),
+    ];
+    const before = estimateTokens(msgs);
+    const out = await fullCompact(provider, msgs, 2);
+    expect(out.some((m) => m.origin.kind === 'user_verbatim')).toBe(false);
+    expect(summaryOf(out).message.content).toContain('兜底截断');
+    expect(estimateTokens(out)).toBeLessThan(before);
+  });
+
+  it('兜底产物仍无净收益时保留原历史，不越压越大', async () => {
+    const { provider } = makeFakeProvider([
+      { textChunks: [], finalContent: [textBlock('[工具结果]')] },
+      { textChunks: [], finalContent: [textBlock('[工具结果]')] },
+      { textChunks: [], finalContent: [textBlock('[工具结果]')] },
+    ]);
+    const msgs: StoredMessage[] = [
+      stored({ role: 'user', content: '甲' }, { kind: 'user' }),
+      stored({ role: 'assistant', content: [textBlock('a')] }, { kind: 'assistant' }),
+      stored({ role: 'user', content: '乙' }, { kind: 'user' }),
+      stored({ role: 'assistant', content: [textBlock('b')] }, { kind: 'assistant' }),
+      stored({ role: 'user', content: '最近1' }, { kind: 'user' }),
+      stored({ role: 'assistant', content: [textBlock('最近2')] }, { kind: 'assistant' }),
+    ];
+    const out = await fullCompact(provider, msgs, 2);
+    expect(out).toBe(msgs);
   });
 });

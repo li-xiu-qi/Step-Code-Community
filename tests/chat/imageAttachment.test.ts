@@ -6,7 +6,10 @@ import {
   formatImagePathText,
   formatPlaceholder,
   isImagePathMarker,
+  recallUserInput,
 } from '../../src/chat/imageAttachment.js';
+
+const PNG_1X1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
 describe('formatPlaceholder', () => {
   it('生成固定英文占位符', () => {
@@ -25,12 +28,15 @@ describe('ImageAttachmentStore', () => {
     expect(s.size()).toBe(2);
   });
 
-  it('clear 后 id 重新从 1 开始', () => {
+  it('clear 后 id 不复用，旧占位符标记为失效', () => {
     const s = new ImageAttachmentStore();
-    s.add('X', 'image/png', 1, 1);
+    const first = s.add('X', 'image/png', 1, 1);
     s.clear();
-    expect(s.size()).toBe(0);
-    expect(s.add('Y', 'image/png', 1, 1).id).toBe(1);
+    const second = s.add('Y', 'image/png', 1, 1);
+    expect(s.size()).toBe(1);
+    expect(second.id).toBe(2);
+    expect(extractImageContent(first.placeholder, s).staleImageIds).toEqual([1]);
+    expect(extractImageContent(second.placeholder, s).staleImageIds).toEqual([]);
   });
 
   it('add 带 path 时附件携带落盘路径', () => {
@@ -98,11 +104,23 @@ describe('extractImageContent', () => {
     expect(imgs.length).toBe(2);
   });
 
-  it('已删除的占位符（store 查不到）留作文本，不展开', () => {
+  it('用户手打的未知占位符留作文本，不误报为失效附件', () => {
     const s = new ImageAttachmentStore();
     const r = extractImageContent('手打 [image #77 (5×5)] 文字', s);
     expect(r.imageCount).toBe(0);
+    expect(r.staleImageIds).toEqual([]);
     expect(r.content).toBe('手打 [image #77 (5×5)] 文字');
+  });
+
+  it('同一会话内回顾后重发仍展开同一张原图', () => {
+    const s = new ImageAttachmentStore();
+    const a = s.add('BASE64DATA', 'image/png', 800, 600);
+    const first = extractImageContent(a.placeholder, s);
+    const resent = extractImageContent(a.placeholder, s);
+    expect(first.imageCount).toBe(1);
+    expect(resent.imageCount).toBe(1);
+    expect(resent.staleImageIds).toEqual([]);
+    expect((resent.content as Anthropic.ContentBlockParam[])[0]).toMatchObject({ type: 'image' });
   });
 
   it('不支持的 mediaType 回落 image/png', () => {
@@ -111,6 +129,77 @@ describe('extractImageContent', () => {
     const r = extractImageContent(a.placeholder, s);
     const img = (r.content as Anthropic.ContentBlockParam[]).find((b) => b.type === 'image') as Anthropic.ImageBlockParam;
     expect(img.source).toMatchObject({ media_type: 'image/png' });
+  });
+});
+
+describe('recallUserInput', () => {
+  it('同会话回顾复用原附件，并不把路径机器标记带回输入框', () => {
+    const s = new ImageAttachmentStore();
+    const a = s.add('BASE64DATA', 'image/png', 800, 600);
+    const content: Anthropic.MessageParam['content'] = [
+      { type: 'text', text: '看图 ' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'BASE64DATA' } },
+      { type: 'text', text: ' 继续说' },
+      { type: 'text', text: formatImagePathText(['C:/x/a.png'])! },
+    ];
+    const r = recallUserInput(content, s);
+    expect(r).toEqual({ text: `看图 ${a.placeholder} 继续说`, missingImageCount: 0 });
+    expect(s.size()).toBe(1);
+    expect(extractImageContent(r.text, s).imageCount).toBe(1);
+  });
+
+  it('clear 后从历史图片块重新登记有效占位符，可立即重发', () => {
+    const s = new ImageAttachmentStore();
+    s.add(PNG_1X1, 'image/png', 1, 1);
+    s.clear();
+    const content: Anthropic.MessageParam['content'] = [
+      { type: 'text', text: '重发 ' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG_1X1 } },
+    ];
+    const r = recallUserInput(content, s);
+    expect(r.missingImageCount).toBe(0);
+    expect(r.text).toBe(`重发 ${s.get(2)!.placeholder}`);
+    const resent = extractImageContent(r.text, s);
+    expect(resent.imageCount).toBe(1);
+    expect(resent.staleImageIds).toEqual([]);
+    expect(resent.content).toEqual([
+      { type: 'text', text: '重发 ' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG_1X1 } },
+    ]);
+  });
+
+  it('resume 后的 stepref 先还原附件，再生成可发送占位符', () => {
+    const s = new ImageAttachmentStore();
+    const attachments = {
+      rehydrate: (cwd: string, ref: string) => {
+        expect(cwd).toBe('C:/work');
+        expect(ref).toBe('stepref:abc');
+        return PNG_1X1;
+      },
+      pathFor: () => 'C:/sessions/attachments/abc.png',
+    };
+    const content: Anthropic.MessageParam['content'] = [
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'stepref:abc' } },
+    ];
+    const r = recallUserInput(content, s, attachments, 'C:/work');
+    expect(r).toEqual({ text: s.get(1)!.placeholder, missingImageCount: 0 });
+    expect(s.get(1)!.path).toBe('C:/sessions/attachments/abc.png');
+    expect(extractImageContent(r.text, s).imageCount).toBe(1);
+  });
+
+  it('附件文件缺失时报告数量，不伪造可发送图片', () => {
+    const s = new ImageAttachmentStore();
+    const attachments = {
+      rehydrate: () => null,
+      pathFor: () => { throw new Error('缺失附件不应再次落盘'); },
+    };
+    const content: Anthropic.MessageParam['content'] = [
+      { type: 'text', text: '只剩文本' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'stepref:missing' } },
+    ];
+    const r = recallUserInput(content, s, attachments, 'C:/work');
+    expect(r).toEqual({ text: '只剩文本', missingImageCount: 1 });
+    expect(s.size()).toBe(0);
   });
 });
 

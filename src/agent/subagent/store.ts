@@ -14,6 +14,8 @@ import { deriveTitle, type SessionData, type SessionMeta, type SessionStore, typ
 export interface SubagentLock {
   pid: number;
   startedAt: string;
+  /** 本次执行的所有权标记；release 只能删除同 token 的锁，防止旧 runner 释放新 runner。 */
+  token?: string;
 }
 
 /** delete 的结果：deleted = 已删；locked = 持有活跃锁拒删；missing = 不存在。 */
@@ -429,9 +431,9 @@ export class SubagentStore {
    * - 进程已死或旧锁无 pid → 视为 stale，回收锁文件后重试一次获取。
    * - 进程仍存活 → 照旧拒绝，返回 false。
    */
-  acquireLock(cwd: string, id: string): boolean {
+  acquireLock(cwd: string, id: string, token?: string): boolean {
     mkdirSync(this.dir(cwd), { recursive: true });
-    const lock: SubagentLock = { pid: process.pid, startedAt: new Date().toISOString() };
+    const lock: SubagentLock = { pid: process.pid, startedAt: new Date().toISOString(), token: token ?? randomUUID() };
     const lockPath = this.lockFileFor(cwd, id);
     try {
       writeFileSync(lockPath, JSON.stringify(lock), { encoding: 'utf8', flag: 'wx' });
@@ -449,10 +451,15 @@ export class SubagentStore {
     }
   }
 
-  /** 释放活跃锁（不存在也算成功）。 */
-  releaseLock(cwd: string, id: string): void {
+  /** 释放活跃锁（不存在也算成功）；带 token 时只能释放当前执行自己的锁。 */
+  releaseLock(cwd: string, id: string, token?: string): void {
+    const lockPath = this.lockFileFor(cwd, id);
     try {
-      rmSync(this.lockFileFor(cwd, id), { force: true });
+      if (token !== undefined) {
+        const current = JSON.parse(readFileSync(lockPath, 'utf8')) as SubagentLock;
+        if (current.token !== token) return;
+      }
+      rmSync(lockPath, { force: true });
     } catch {
       // 锁释放失败不阻塞主流程；残留锁会让 delete 拒删，由用户显式处理
     }

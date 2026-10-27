@@ -181,6 +181,8 @@ export class ActivityLine implements Component {
   private busy = false;
   private startedAt = 0;
   private outputChars = 0;
+  private actualOutputTokens?: number;
+  private activeToolName?: string;
   private thinkingActive = false;
   private thinkingPreview = '';
   private frame = 0;
@@ -225,6 +227,8 @@ export class ActivityLine implements Component {
       this.thinkingActive = false;
       this.thinkingPreview = '';
       this.outputChars = 0;
+      this.actualOutputTokens = undefined;
+      this.activeToolName = undefined;
     }
     this.cache.invalidate();
   }
@@ -241,8 +245,26 @@ export class ActivityLine implements Component {
   }
 
   /** 工具活动心跳（tool_start/tool_end 时调用）：停滞判定把工具执行算作进展。 */
-  noteToolActivity(): void {
+  noteToolActivity(name?: string): void {
     this.lastProgressAt = Date.now();
+    if (name !== undefined) {
+      this.activeToolName = name;
+      this.cache.invalidate();
+    }
+  }
+
+  /** 工具终态后清除等待名，避免把后续模型生成误显示为仍在等待同一个工具。 */
+  endToolActivity(): void {
+    this.activeToolName = undefined;
+    this.lastProgressAt = Date.now();
+    this.cache.invalidate();
+  }
+
+  /** 累加真实 model.usage 输出 token；首次到达后覆盖字符估算，保持整轮累计口径。 */
+  addOutputTokens(n: number): void {
+    this.actualOutputTokens = (this.actualOutputTokens ?? 0) + n;
+    this.lastProgressAt = Date.now();
+    this.cache.invalidate();
   }
 
   setThinking(active: boolean, preview = ''): void {
@@ -275,8 +297,17 @@ export class ActivityLine implements Component {
 
     const spin = c.warn(SPINNER[this.frame]!);
     const elapsed = formatElapsed(Date.now() - this.startedAt);
-    const tok = this.outputChars > 0 ? ` · ↓ ${formatCount(Math.round(this.outputChars / 4))} tok` : '';
-    const state = this.thinkingActive ? '思考中' : this.tip !== '' ? this.tip : this.verb !== '' ? this.verb : '运行中';
+    const tokenCount = this.actualOutputTokens ?? Math.round(this.outputChars / 4);
+    const tok = tokenCount > 0 ? ` · ↓ ${formatCount(tokenCount)} tok` : '';
+    const state = this.thinkingActive
+      ? '思考中'
+      : this.activeToolName !== undefined
+        ? `等待 ${this.activeToolName}`
+        : this.tip !== ''
+          ? this.tip
+          : this.verb !== ''
+            ? this.verb
+            : '运行中';
     // 停滞检测：STALL_MS 无进展（无新 token、无思考更新、无工具活动）→ 状态词变红并标注
     // 停滞时长，把「还在等」与「疑似卡住」区分开（参照成熟实现的 stalled 语义，2s 渐变
     // 在我们这里简化为阈值切换——差分渲染下渐变要每帧重绘，不值得）。

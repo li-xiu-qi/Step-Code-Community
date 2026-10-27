@@ -540,6 +540,21 @@ describe('SubagentStore', () => {
     expect(subStore.delete(cwd, s.id)).toBe('missing');
   });
 
+  it('release 带 token 时旧 runner 不能释放新 runner 的锁', () => {
+    const subStore = makeSubagentStore();
+    const cwd = process.cwd();
+    const s = subStore.create(cwd, { model: 'm', agentType: 'general', depth: 1, parentId: 'p' });
+    expect(subStore.acquireLock(cwd, s.id, 'old')).toBe(true);
+    subStore.releaseLock(cwd, s.id, 'old');
+    expect(subStore.acquireLock(cwd, s.id, 'new')).toBe(true);
+    // 旧 runner 迟到释放：不能把 new 的锁删掉。
+    subStore.releaseLock(cwd, s.id, 'old');
+    expect(subStore.acquireLock(cwd, s.id, 'third')).toBe(false);
+    subStore.releaseLock(cwd, s.id, 'new');
+    expect(subStore.acquireLock(cwd, s.id, 'third')).toBe(true);
+    subStore.releaseLock(cwd, s.id, 'third');
+  });
+
   it('锁 stale 检测：pid 已死则回收后 acquire / delete 成功；pid 活着则拒绝；旧锁无 pid 也回收', async () => {
     const { sessions, subStore } = makeStores();
     const cwd = process.cwd();

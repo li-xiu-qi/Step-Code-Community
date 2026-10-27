@@ -73,6 +73,18 @@ describe('NODE_ENV 分流的加载结构约束', () => {
     expect(pkg.bin['step']).toBe('dist/main.js');
   });
 
+  it('堆重启动的环境恢复先于堆充足早退', () => {
+    const src = read('src/main.ts');
+    const earlyReturn = src.indexOf('if (currentHeapMB >= TARGET_HEAP_MB * 0.9)');
+    const restore = src.indexOf('heap.restoreOriginalNodeOptions(originalNodeOptions)');
+    const clearMarker = src.indexOf("delete process.env.STEP_CODE_HEAP_REEXEC;");
+    expect(earlyReturn).toBeGreaterThanOrEqual(0);
+    expect(restore).toBeGreaterThanOrEqual(0);
+    expect(clearMarker).toBeGreaterThanOrEqual(0);
+    expect(restore).toBeLessThan(earlyReturn);
+    expect(clearMarker).toBeLessThan(earlyReturn);
+  });
+
   it('package.json 的 dev 脚本走引导入口而非 cli.ts', () => {
     // pnpm dev 若直接跑 cli.ts，开发者会撞上「两包一致走 dev」以外的分流组合，
     // 且与分发形态的行为不一致。

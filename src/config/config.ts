@@ -124,11 +124,11 @@ export interface SearchConfig {
   image?: SearchEndpointConfig;
   /**
    * 搜索提供商链（顺序即优先级，在列即启用）。
-   * 可选值：stepfun / kimi / tavily / anysearch / doubao（全为 key 制；
+   * 可选值：stepfun / stepfun-api / stepfun-plan / kimi / tavily / anysearch / doubao（全为 key 制；
    * HTML 抓取类提供商已移除，不维护逆向）。
    * 缺省链：stepfun → kimi → tavily → anysearch → doubao（豆包搜索免费额度
    * 每账号每月 500 次，固定放链尾保护额度）。
-   * 无 key 的 key 制提供商自动跳过；搜索凭据只从 [search.<name>] key 或
+   * 无 key 的 key 制提供商自动跳过；搜索凭据只从 [search.<name>] key / keys 或
    * 对应环境变量取，不读渠道表。
    */
   providers?: string[];
@@ -144,6 +144,10 @@ export interface SearchConfig {
   imageDisabledProviders?: string[];
   /** 各提供商的 key/自定义端点/开关（[search.tavily] 等子段）。 */
   stepfun?: SearchProviderConfig;
+  /** 标准 API 内容搜索通道（[search.stepfun-api]）。 */
+  stepfunApi?: SearchProviderConfig;
+  /** Step Plan 订阅内容搜索通道（[search.stepfun-plan]）。 */
+  stepfunPlan?: SearchProviderConfig;
   kimi?: SearchProviderConfig;
   tavily?: SearchProviderConfig;
   anysearch?: SearchProviderConfig;
@@ -152,8 +156,10 @@ export interface SearchConfig {
 
 /** 单个搜索提供商的配置段。 */
 export interface SearchProviderConfig {
-  /** API key；缺省读对应环境变量（TAVILY_API_KEY / ANYSEARCH_API_KEY / DOUBAO_SEARCH_API_KEY）。 */
+  /** 主 API key；与 keys 同配时排在第一，缺省读对应环境变量。 */
   key?: string;
+  /** 备用 API keys，按数组顺序降级；与 key 合并并去重。 */
+  keys?: string[];
   /** 自定义端点覆盖。 */
   url?: string;
   /** false 则禁用（等价于加进 disabledProviders）。 */
@@ -957,17 +963,28 @@ export function resolveSearchConfig(raw: unknown): SearchConfig {
   if (imageProviders !== undefined) cfg.imageProviders = imageProviders;
   const imageDisabledProviders = asStringArray(t['image_disabled_providers']);
   if (imageDisabledProviders !== undefined) cfg.imageDisabledProviders = imageDisabledProviders;
-  for (const name of ['stepfun', 'kimi', 'tavily', 'anysearch', 'doubao'] as const) {
-    const s = t[name];
+  const providerSections = [
+    ['stepfun', 'stepfun'],
+    ['stepfun-api', 'stepfunApi'],
+    ['stepfun-plan', 'stepfunPlan'],
+    ['kimi', 'kimi'],
+    ['tavily', 'tavily'],
+    ['anysearch', 'anysearch'],
+    ['doubao', 'doubao'],
+  ] as const;
+  for (const [tomlName, prop] of providerSections) {
+    const s = t[tomlName];
     if (typeof s !== 'object' || s === null) continue;
     const st = s as Record<string, unknown>;
     const entry: SearchProviderConfig = {};
     const k = asString(st['key']);
     if (k !== undefined) entry.key = k;
+    const keys = asStringArray(st['keys']);
+    if (keys !== undefined) entry.keys = keys;
     const u = asString(st['url']);
     if (u !== undefined) entry.url = u;
     if (typeof st['enabled'] === 'boolean') entry.enabled = st['enabled'];
-    if (entry.key !== undefined || entry.url !== undefined || entry.enabled !== undefined) cfg[name] = entry;
+    if (entry.key !== undefined || entry.keys !== undefined || entry.url !== undefined || entry.enabled !== undefined) cfg[prop] = entry;
   }
   return cfg;
 }

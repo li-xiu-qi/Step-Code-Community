@@ -60,7 +60,8 @@ Promise.all([
   import('node:path'),
   import('./lifecycle.js'),
   import('./stderrRecorder.js'),
-]).then(async ([v8, cp, osMod, pathMod, life, stderrRec]) => {
+  import('./heapOptions.js'),
+]).then(async ([v8, cp, osMod, pathMod, life, stderrRec, heap]) => {
   const totalMB = Math.floor(osMod.default.totalmem() / 1048576);
   const TARGET_HEAP_MB =
     HEAP_ENV_MB > 0 ? HEAP_ENV_MB : Math.min(8192, Math.max(4096, Math.floor(totalMB / 4)));
@@ -85,17 +86,22 @@ Promise.all([
     life.beginLifecycle(diagDir, 'app');
     import('./cli.js').catch((e) => { console.error(e); process.exit(1); });
   };
+  // 标记读完即删：它只是 re-exec 防循环的一次性凭证，留在环境里会随工具调用
+  // 遗传给孙进程（bash 工具里再跑 step 会误判「已 re-exec」而跳过堆保障，
+  // 2026-10-12 冒烟测试实测中招）。清理必须先于堆充足的早退，否则成功重启动
+  // 反而会把临时 NODE_OPTIONS 与标记留给应用及其子进程。
+  const isReexecChild = process.env.STEP_CODE_HEAP_REEXEC !== undefined;
+  delete process.env.STEP_CODE_HEAP_REEXEC;
+  const originalNodeOptions = process.env.STEP_CODE_HEAP_ORIGINAL_NODE_OPTIONS;
+  delete process.env.STEP_CODE_HEAP_ORIGINAL_NODE_OPTIONS;
+  // SEA 在启动期读取 NODE_OPTIONS；进入应用前恢复原值，后续工具进程不继承临时堆参数。
+  if (isReexecChild) heap.restoreOriginalNodeOptions(originalNodeOptions);
   const currentHeapMB = v8.default.getHeapStatistics().heap_size_limit / 1024 / 1024;
   if (currentHeapMB >= TARGET_HEAP_MB * 0.9) {
     // 堆够大 → 加载 cli
     loadCli();
     return;
   }
-  // 标记读完即删：它只是 re-exec 防循环的一次性凭证，留在环境里会随工具调用
-  // 遗传给孙进程（bash 工具里再跑 step 会误判「已 re-exec」而跳过堆保障，
-  // 2026-10-12 冒烟测试实测中招）。
-  const isReexecChild = process.env.STEP_CODE_HEAP_REEXEC !== undefined;
-  delete process.env.STEP_CODE_HEAP_REEXEC;
   if (isReexecChild) {
     // 已是 re-exec 进程但仍不够（系统/容器内存限制压低了 --max-old-space-size）：告警一次，
     // 不静默裸跑、不无限重试。带着现有堆上限继续，让用户在 FATAL ERROR 前有线索。
@@ -106,7 +112,8 @@ Promise.all([
     loadCli();
     return;
   }
-  // 堆不够：re-exec 加 --max-old-space-size。
+  // 堆不够：re-exec 加 --max-old-space-size。普通 Node 继续经 argv 接收；SEA 的
+  // 默认 env 扩展只认 NODE_OPTIONS，直接附在 exe 后的标志不会进入 execArgv。
   // 转发原有 node 标志（--inspect / --enable-source-maps / --import 等），剔除已存在的
   // --max-old-space-size 避免重复冲突——调试与 source-map 不因 re-exec 静默失效。
   const forwarded = process.execArgv.filter((a) => !a.startsWith('--max-old-space-size'));
@@ -116,6 +123,20 @@ Promise.all([
   // （2026-10-12 取证：堆 OOM 实测退出码 134 ≠ 崩溃码 0xC0000409，10-06 的归因有误，
   // 真正死因需要 C 层文本证据）。父进程 tee 一份到 crash-stderr.log 是唯一通道。
   // 行为对价不变：stdin/stdout 仍 inherit，stderr 透传终端；退出码经 'close' 透传。
+  const reexecArgs = JSON.stringify(process.argv);
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    NODE_OPTIONS: heap.withHeapTarget(process.env.NODE_OPTIONS, TARGET_HEAP_MB, [
+      '--report-on-fatalerror',
+      '--heapsnapshot-near-heap-limit=1',
+      `--diagnostic-dir=${diagDir}`,
+    ]),
+    STEP_CODE_HEAP_REEXEC: '1',
+    STEP_CODE_HEAP_REEXEC_ARGS: reexecArgs,
+  };
+  if (process.env.NODE_OPTIONS !== undefined) {
+    childEnv.STEP_CODE_HEAP_ORIGINAL_NODE_OPTIONS = process.env.NODE_OPTIONS;
+  }
   const child = cp.spawn(
     process.execPath,
     [
@@ -128,7 +149,10 @@ Promise.all([
       ...forwarded,
       ...process.argv.slice(1),
     ],
-    { stdio: ['inherit', 'inherit', 'pipe'], env: { ...process.env, STEP_CODE_HEAP_REEXEC: '1' } },
+    {
+      stdio: ['inherit', 'inherit', 'pipe'],
+      env: childEnv,
+    },
   );
   stderrRec.attachStderrRecorder(child, pathMod.join(diagDir, 'crash-stderr.log'));
   let spawnFailed = false;

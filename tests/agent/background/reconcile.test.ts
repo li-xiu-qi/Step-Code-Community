@@ -79,6 +79,17 @@ describe('BackgroundManager 任务落盘（tasksDir）', () => {
 });
 
 describe('BackgroundManager.reconcile 对账', () => {
+  it('恢复大日志只保留合法尾部，outputBytes 仍记录完整文件大小', () => {
+    const large = '前'.repeat(70_000) + '尾部标记';
+    writeMeta('task-large', { ...BASE_META, status: 'completed' }, large);
+    const m = new BackgroundManager(10, { tasksDir });
+    m.reconcile(new Set());
+    const task = m.get('task-large')!;
+    expect(task.output.endsWith('尾部标记')).toBe(true);
+    expect(task.outputBytes).toBe(Buffer.byteLength(large, 'utf8'));
+    expect(task.output).not.toContain('\uFFFD');
+    expect(task.output.length).toBeLessThanOrEqual(64 * 1024);
+  });
   it('磁盘 running + pid 已死 → 标记 lost 并列入待通知；meta 更新为 lost', () => {
     writeMeta('task-dead', { ...BASE_META, status: 'running', kind: 'process', pid: 2 ** 22 + 12345 });
     const m = new BackgroundManager(10, { tasksDir });

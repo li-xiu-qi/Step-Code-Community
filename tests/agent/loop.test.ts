@@ -169,10 +169,11 @@ describe('runAgent', () => {
     const events = await collect(runAgent(baseOpts(provider, messages)));
 
     const usage = events.find((e) => e.type === 'usage') as
-      | { type: 'usage'; totalTokens: number; measuredLength?: number }
+      | { type: 'usage'; totalTokens: number; measuredLength?: number; outputTokens?: number }
       | undefined;
     expect(usage).toBeDefined();
     expect(usage!.totalTokens).toBe(120);
+    expect(usage!.outputTokens).toBe(20);
     // 真实 usage 覆盖当轮完整历史（user + assistant），游标为全长 → UI 侧尾部为空、不叠加估算
     expect(usage!.measuredLength).toBe(messages.length);
     expect(messages).toHaveLength(2);

@@ -1,4 +1,6 @@
 import type Anthropic from '@anthropic-ai/sdk';
+import { isStepref, type AttachmentStore } from '../session/attachments.js';
+import { parseImageMeta } from '../tools/imageMeta.js';
 
 /**
  * 输入框图片附件登记表 + 占位符提取。
@@ -9,7 +11,8 @@ import type Anthropic from '@anthropic-ai/sdk';
  * 成 Anthropic image content block，删掉的占位符自然不发。
  *
  * 占位符是固定英文格式的机器标记，不随界面语言变化，便于稳定正则匹配。
- * 作用域为单次会话：/new、/resume、会话切换时 clear()，id 重新从 1 开始。
+ * 作用域为单次会话：/new、/fork、/resume 时 clear()。id 在进程内不复用，
+ * 被 clear 的 id 记为失效，防止历史占位符错配到新会话的同号附件。
  */
 
 export interface ImageAttachment {
@@ -39,6 +42,7 @@ export function formatPlaceholder(id: number, width: number, height: number): st
 export class ImageAttachmentStore {
   private nextId = 1;
   private readonly byId = new Map<number, ImageAttachment>();
+  private readonly retiredIds = new Set<number>();
 
   add(base64: string, mediaType: string, width: number, height: number, path?: string): ImageAttachment {
     const id = this.nextId;
@@ -60,9 +64,17 @@ export class ImageAttachmentStore {
     return this.byId.get(id);
   }
 
+  /** 回顾历史时按真实字节找原附件，避免同一张图每回退一次就新增一份。 */
+  findByData(base64: string, mediaType: string): ImageAttachment | undefined {
+    for (const att of this.byId.values()) {
+      if (att.base64 === base64 && att.mediaType === mediaType) return att;
+    }
+    return undefined;
+  }
+
   clear(): void {
+    for (const id of this.byId.keys()) this.retiredIds.add(id);
     this.byId.clear();
-    this.nextId = 1;
   }
 
   size(): number {
@@ -71,19 +83,28 @@ export class ImageAttachmentStore {
 
   /** 扫描文本，返回其中仍存在（能在 store 里查到）的占位符对应的图片 id，按出现顺序去重。 */
   activeIds(text: string): number[] {
-    const ids: number[] = [];
-    const seen = new Set<number>();
-    PLACEHOLDER_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = PLACEHOLDER_RE.exec(text)) !== null) {
-      const id = Number.parseInt(m[1]!, 10);
-      if (!seen.has(id) && this.byId.has(id)) {
-        seen.add(id);
-        ids.push(id);
-      }
-    }
-    return ids;
+    return placeholderIds(text).filter((id) => this.byId.has(id));
   }
+
+  /** 返回曾被本 store 分配、随后因会话切换而失效的占位符 id。 */
+  staleIds(text: string): number[] {
+    return placeholderIds(text).filter((id) => this.retiredIds.has(id));
+  }
+}
+
+function placeholderIds(text: string): number[] {
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  PLACEHOLDER_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PLACEHOLDER_RE.exec(text)) !== null) {
+    const id = Number.parseInt(match[1]!, 10);
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
 }
 
 const SUPPORTED_MEDIA = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
@@ -105,6 +126,8 @@ export interface ExtractResult {
   content: Anthropic.MessageParam['content'];
   /** 命中的图片数量（0 表示纯文本）。 */
   imageCount: number;
+  /** 本会话已经失效的占位符 id；提交层据此阻止把旧图当普通文本重发。 */
+  staleImageIds: number[];
   /** 展示给转录区的用户文本：占位符已折叠掉，保留正文。 */
   displayText: string;
 }
@@ -119,6 +142,7 @@ export function extractImageContent(text: string, store: ImageAttachmentStore): 
   const displayParts: string[] = [];
   let cursor = 0;
   let imageCount = 0;
+  const staleImageIds = store.staleIds(text);
 
   const pushText = (seg: string): void => {
     if (seg === '' || seg.trim() === '') return;
@@ -145,13 +169,76 @@ export function extractImageContent(text: string, store: ImageAttachmentStore): 
   pushText(text.slice(cursor));
 
   if (imageCount === 0) {
-    return { content: text, imageCount: 0, displayText: text };
+    return { content: text, imageCount: 0, staleImageIds, displayText: text };
   }
   return {
     content: blocks,
     imageCount,
+    staleImageIds,
     displayText: displayParts.join('').trim(),
   };
+}
+
+export interface RecalledUserInput {
+  /** 可重新编辑的完整输入：文本原位保留，图片换成本次会话有效的占位符。 */
+  text: string;
+  /** 因附件文件缺失或图片字节无法识别而无法恢复的图片数。 */
+  missingImageCount: number;
+}
+
+/**
+ * 从历史 user content 重建输入框草稿。
+ *
+ * 与 extractUserText 的「只抽展示文本」不同，这里要支持重新发送：图片块必须恢复成
+ * ImageAttachmentStore 里真实存在的附件与占位符。resume 后的大图可能是 stepref，
+ * 先从附件仓还原；已经在内存里的同图复用原 id，避免反复回顾制造重复附件。
+ * 末尾的 Attached image file 机器标记不回到输入框，重新提交时会按当前附件再生成。
+ */
+export function recallUserInput(
+  content: Anthropic.MessageParam['content'],
+  store: ImageAttachmentStore,
+  attachments?: Pick<AttachmentStore, 'rehydrate' | 'pathFor'>,
+  cwd?: string,
+): RecalledUserInput {
+  if (typeof content === 'string') return { text: content, missingImageCount: 0 };
+  const parts: string[] = [];
+  let missingImageCount = 0;
+  for (const block of content) {
+    if (block.type === 'text') {
+      if (!isImagePathMarker(block.text)) parts.push(block.text);
+      continue;
+    }
+    if (block.type !== 'image' || block.source.type !== 'base64') continue;
+
+    let base64: string | null = block.source.data;
+    if (isStepref(base64)) {
+      base64 = attachments !== undefined && cwd !== undefined ? attachments.rehydrate(cwd, base64) : null;
+      if (base64 === null) {
+        missingImageCount += 1;
+        continue;
+      }
+    }
+    const mediaType = block.source.media_type;
+    let att = store.findByData(base64, mediaType);
+    if (att === undefined) {
+      const meta = parseImageMeta(Buffer.from(base64, 'base64'));
+      if (meta === null || meta.width <= 0 || meta.height <= 0) {
+        missingImageCount += 1;
+        continue;
+      }
+      let path: string | undefined;
+      if (attachments !== undefined && cwd !== undefined) {
+        try {
+          path = attachments.pathFor(cwd, base64, mediaType);
+        } catch {
+          path = undefined; // 落盘失败不阻断回顾，原图仍可内联重发
+        }
+      }
+      att = store.add(base64, mediaType, meta.width, meta.height, path);
+    }
+    parts.push(att.placeholder);
+  }
+  return { text: parts.join(''), missingImageCount };
 }
 
 /** 模型侧贴图路径标记的行前缀。历史回放据此过滤机器标记（不进用户可见文本）。 */

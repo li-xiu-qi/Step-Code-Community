@@ -51,15 +51,19 @@ describe('bash 前台执行', () => {
     expect(r.content).toContain('退出码：3');
   });
 
-  it('Esc 中断（abort）：杀进程返回中断错误', async () => {
+  it('Esc 中断（abort）：杀进程返回中断错误并释放前台名额', async () => {
     const controller = new AbortController();
+    const background = new BackgroundManager();
     setTimeout(() => controller.abort(), 300);
     const r = await bashTool.execute(
       { command: 'sleep 5', timeout: 60 },
-      { cwd: process.cwd(), signal: controller.signal, background: new BackgroundManager() },
+      { cwd: process.cwd(), signal: controller.signal, background },
     );
     expect(r.isError).toBe(true);
     expect(r.content).toContain('用户中断');
+    expect(background.activeCount()).toBe(0);
+    expect(background.listForeground()).toHaveLength(0);
+    expect(background.list()[0]?.status).toBe('failed');
   });
 
   it('Esc 中断（abort）且有输出时：交出已收集输出并标注不完整', async () => {
@@ -283,7 +287,7 @@ describe('bash 前台任务主动转后台（detach）', () => {
   it('& 起常驻进程后转后台：exit 触发即终态，不因管道被孙进程持有而挂起', async () => {
     // 回归点：2026-09-07 clipmate 启动场景（后台路径）。
     // bash 用 & 起了常驻进程，bash 退出后管道写端被孙进程持有，
-    // close 事件不来导致后台任务永远不 settle。修复：exit 事件 + 500ms 兜底。
+    // close 事件不来导致后台任务永远不 settle。修复：exit 事件 + 排空窗口兜底。
     const settled: string[] = [];
     const mgr = new BackgroundManager(10, { onSettle: (t) => settled.push(t.id) });
 
@@ -295,7 +299,7 @@ describe('bash 前台任务主动转后台（detach）', () => {
     expect(r.content).toContain('已转为后台任务');
     const id = mgr.list()[0]!.id;
 
-    // 关键断言：bash exit 后 500ms 兜底触发 settle，不等 sleep 30 结束
+    // 关键断言：bash exit 后排空窗口空闲闸到点触发 settle，不等 sleep 30 结束
     for (let i = 0; i < 50 && mgr.get(id)?.status === 'running'; i++) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
@@ -308,22 +312,23 @@ describe('bash 前台任务主动转后台（detach）', () => {
 
   // 以下两条回归点：2026-09-08 排空窗口改造。孙进程继承管道写端后，bash 退出并不等于输出排空——
   // 孙进程可能还在往管道里写。旧实现是 exit 后固定 500ms 强制置 end，会把还在流的输出切掉；
-  // 新实现是空闲 250ms / 硬上限 2s 双闸，持续有输出就续等。
+  // 新实现是空闲 1000ms / 硬上限 5s 双闸，持续有输出就续等。
   it('bash 退出后孙进程仍在写输出：排空窗口续等，不因固定延时切掉尾部', async () => {
-    // 孙进程在 bash 退出后再活 ~900ms 并持续输出，总跨度超过旧实现的 500ms 一刀切
-    // 但落在新实现的 2s 硬上限之内——新旧实现的输出完整性在这里可区分。
+    // 孙进程明确活得比前台超时久：10 个 tick、间隔 250ms，总跨度 ~2.5s，
+    // timeout=1s 保证一定走「前台超时转后台」而不是闲机上的正常结束路径。
+    // 总跨度仍落在 5s 硬上限内，新旧实现的输出完整性在这里可区分。
     const mgr = new BackgroundManager(10, { onSettle: () => {} });
     const r = await bashTool.execute(
       {
         command:
-          'for i in 1 2 3 4 5 6; do echo "tick-$i"; sleep 0.15; done & echo launched',
-        timeout: 2,
+          'for i in $(seq 1 10); do echo "tick-$i"; sleep 0.25; done & echo launched',
+        timeout: 1,
       },
       { cwd: process.cwd(), background: mgr },
     );
     expect(r.isError).toBe(false);
     expect(r.content).toContain('launched');
-    // 关键断言：后台任务要把孙进程写出的 tick 收全（6 个），而不是在 500ms 处截断
+    // 关键断言：后台任务要把孙进程写出的 tick 收全（10 个），而不是在空闲闸处截断
     const id = mgr.list()[0]!.id;
     for (let i = 0; i < 60 && mgr.get(id)?.status === 'running'; i++) {
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -331,12 +336,12 @@ describe('bash 前台任务主动转后台（detach）', () => {
     const task = mgr.get(id);
     expect(task?.status).toBe('completed');
     const ticks = (task?.output.match(/tick-/g) ?? []).length;
-    expect(ticks).toBe(6);
+    expect(ticks).toBe(10);
   }, 20000);
 
-  it('bash 退出后孙进程持续输出超过硬上限：2s 强制收，不无限等', async () => {
+  it('bash 退出后孙进程持续输出超过硬上限：5s 强制收，不无限等', async () => {
     // 反向边界：硬上限必须存在，否则「输出一直不停」会把排空窗口拖成新的无限阻塞。
-    // 孙进程活 6s（远超 2s 硬上限），任务必须在数秒内结算，不能等到孙进程自己结束。
+    // 孙进程逻辑寿命 6s，且高负载还可能延长；硬上限必须先于自然结束触发。
     const mgr = new BackgroundManager(10, { onSettle: () => {} });
     const r = await bashTool.execute(
       { command: 'for i in $(seq 1 60); do echo "tick-$i"; sleep 0.1; done & echo launched', timeout: 2 },
@@ -351,8 +356,8 @@ describe('bash 前台任务主动转后台（detach）', () => {
     const elapsed = Date.now() - t0;
     const task = mgr.get(id);
     expect(task?.status).toBe('completed');
-    // 硬上限 2s + 轮询余量，远小于孙进程的 6s 寿命
-    expect(elapsed).toBeLessThan(5_000);
+    // 硬上限 5s + 高负载轮询余量；不能等持续输出的孙进程自然结束。
+    expect(elapsed).toBeLessThan(8_000);
     mgr.stop(id);
   }, 20000);
 });

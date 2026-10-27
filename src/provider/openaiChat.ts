@@ -115,6 +115,7 @@ export class OpenAiChatProvider implements ChatProvider {
       'content-type': 'application/json',
       // 自报家门：诚实标识客户端与版本（不伪装任何官方客户端），便于上游识别与归因。
       'user-agent': `step-code/${VERSION}`,
+      'x-atg-source': 'step-code',
     };
     // 匿名渠道（免鉴权端点，如限免活动的匿名网关）不发 Authorization 头——
     // 带空值或占位 token 反而可能被上游判为无效 token 而 401，不带头才是匿名语义。

@@ -80,11 +80,13 @@ export class SandboxInterrupt extends Error {
 }
 
 export class DynamicWorkflowSandbox {
-  private readonly deadline: number;
+  private deadline: number;
   private instructionBudget: number;
   /** interrupt handler 触发的中断原因（guest 执行期间）。 */
   private interruptReason: string | null = null;
   private disposed = false;
+  /** __agent 等宿主桥接创建的 deferred/handle，取消时也必须统一回收。 */
+  private readonly hostDisposables = new Set<{ dispose: () => void }>();
 
   private constructor(
     private readonly runtime: QuickJSRuntime,
@@ -112,6 +114,15 @@ export class DynamicWorkflowSandbox {
       }
       return false;
     });
+  }
+
+  /** REPL 复用沙箱时重置本次调用的信号、deadline 与指令预算；一次性 workflow 不需要调用。 */
+  resetExecution(signal: AbortSignal | undefined, wallClockMs: number): void {
+    this.opts.signal = signal;
+    this.opts.wallClockMs = wallClockMs;
+    this.deadline = Date.now() + wallClockMs;
+    this.instructionBudget = this.opts.maxInstructions ?? DEFAULT_MAX_INSTRUCTIONS;
+    this.interruptReason = null;
   }
 
   /** 当前生效的 deadline：优先动态读取器（budget 收紧后即时生效），否则固定值。 */
@@ -189,6 +200,21 @@ export class DynamicWorkflowSandbox {
     }
   }
 
+  /** 登记一个宿主桥接句柄；沙箱先销毁时由 dispose 统一回收。 */
+  trackHostDisposable(disposable: { dispose: () => void }): void {
+    if (this.disposed) {
+      disposable.dispose();
+      return;
+    }
+    this.hostDisposables.add(disposable);
+  }
+
+  /** 正常 settle 后释放登记，避免等待 runtime 销毁才回收。 */
+  releaseHostDisposable(disposable: { dispose: () => void }): void {
+    this.hostDisposables.delete(disposable);
+    disposable.dispose();
+  }
+
   /** 沙箱是否已销毁：在途宿主异步回调（如 __agent 的 spawn.then）据此短路，避免 UseAfterFree。 */
   get isDisposed(): boolean {
     return this.disposed;
@@ -197,6 +223,8 @@ export class DynamicWorkflowSandbox {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    for (const disposable of [...this.hostDisposables]) disposable.dispose();
+    this.hostDisposables.clear();
     this.context.dispose();
     this.runtime.dispose();
   }

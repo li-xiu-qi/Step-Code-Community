@@ -134,12 +134,15 @@ client → server 支持的方法：
 
 - `initialize` — 版本协商，回带 agentInfo 与 agentCapabilities
 - `authenticate` — 占位实现（step-code 不做 ACP 层鉴权，直接 resolve）
-- `session/new` — 创建 agent 会话
+- `session/new` — 创建 agent 会话，接受 `mcpServers`（stdio/http/sse）
 - `session/prompt` — 发送任务，跑一轮 agent，流式 `session/update` 回传
 - `session/cancel` — 取消当前 turn（notification）
-- `session/close` — 关闭内存中的活动会话
+- `session/close` — 关闭内存中的活动会话，并断开会话级 MCP
 - `session/list` — 列出本工作目录可恢复的持久化会话
-- `session/resume` — 从持久化恢复一个历史会话
+- `session/resume` — 从持久化恢复一个历史会话，不回放历史
+- `session/load` — 从持久化恢复会话，并把历史文本回放入 `session/update`
+- `session/delete` — 永久删除持久化会话
+- `session/fork` — 从源会话分叉出可 resume 的新会话
 - `session/set_config_option` — 会话级切换模型
 
 server → client 的回传：
@@ -150,7 +153,8 @@ server → client 的回传：
 已知边界（不声明对应 capability）：
 
 - `fs/read_text_file` / `fs/write_text_file` 未实现。文件改动经 `tool_call` 的 content 回传给编辑器渲染，协议本身没有专门的 diff 字段。
-- 会话级 `mcpServers` 动态挂载不支持。ACP 允许在 `session/new` 传 `mcpServers`，但 step-code 的 MCP 走 `config.toml` 与插件统一管理、在应用启动时装配，不支持向运行中的会话热挂外部 MCP。传入的 `mcpServers` 当前不生效（不会静默假装生效），需要额外工具请用 config 或插件配置。
+- `terminal/*` 与 `elicitation/*` 未实现。shell 与 ask-user 仍走 step-code 本地工具路径。
+- MCP：`session/new` 的 `mcpServers` 支持 stdio/http/sse，按会话前缀连接，`session/close` 或进程退出时断开；不支持会话创建后热挂新 server，也不支持 `type:'acp'` 等不稳定 transport（丢弃并写 stderr）。ACP 模式不并入插件贡献的 MCP，只读 `~/.step-code/mcp.json`。
 
 ## 编排能力
 

@@ -2,6 +2,8 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { startAcpServer } from '../../src/acp/server.js';
 import { SessionStore } from '../../src/session/store.js';
+import { stored } from '../../src/agent/message.js';
+import type { WireEvent } from '../../src/agent/wirelog.js';
 
 /**
  * ACP 协议层测试：不跑真实 agent（prompt 端到端依赖 provider/文件系统），
@@ -15,7 +17,7 @@ interface Harness {
   messages: any[];
 }
 
-function startHarness(store?: SessionStore): Harness {
+function startHarness(store?: SessionStore, runtime?: any): Harness {
   const input = new PassThrough();
   const output = new PassThrough();
   const messages: any[] = [];
@@ -30,7 +32,7 @@ function startHarness(store?: SessionStore): Harness {
     }
   });
   void startAcpServer(
-    { config: {} as any, cwd: process.cwd(), provider: {} as any, store },
+    { config: {} as any, cwd: process.cwd(), provider: {} as any, store, runtime },
     { input, output },
   );
   return { input, output, messages };
@@ -145,6 +147,107 @@ describe('ACP server', () => {
       send(h, 3, 'session/resume', { cwd, sessionId: 'nope' });
       const bad = await waitFor<any>(h, (m) => m.id === 3);
       expect(bad.error).toBeDefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('initialize 声明 loadSession/embeddedContext/delete/fork 与 MCP 能力（注入 runtime 时）', async () => {
+    const h = startHarness(new SessionStore(), {
+      startupToolNames: [],
+      toolSearch: { deferred: [], load: () => {} },
+      manager: {},
+    } as any);
+    harnesses.push(h);
+    send(h, 1, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
+    const res = await waitFor<any>(h, (m) => m.id === 1);
+    const caps = res.result.agentCapabilities;
+    expect(caps.loadSession).toBe(true);
+    expect(caps.promptCapabilities.embeddedContext).toBe(true);
+    expect(caps.sessionCapabilities.delete).toBeDefined();
+    expect(caps.sessionCapabilities.fork).toBeDefined();
+    expect(caps.mcpCapabilities).toMatchObject({ http: true, sse: true });
+  });
+
+  it('session/load 恢复会话并回放历史文本', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'acp-load-'));
+    const store = new SessionStore(dir);
+    try {
+      const cwd = process.cwd();
+      const sess = store.create(cwd, 'test-model');
+      sess.messages = [
+        stored({ role: 'user', content: 'LOAD-HISTORY-USER' }, { kind: 'user' }),
+        stored({ role: 'assistant', content: 'LOAD-HISTORY-ASSISTANT' }, { kind: 'injection' }),
+      ];
+      // 事件日志是 resume 的事实源：只 save 快照而没有 wire 事件时 resume 会按空基底重放。
+      const events: WireEvent[] = sess.messages.map((m) => ({
+        type: 'context.append_message',
+        ts: new Date().toISOString(),
+        message: m,
+      }));
+      store.appendWire(cwd, sess.id, events);
+      store.save(sess);
+
+      const h = startHarness(store);
+      harnesses.push(h);
+      send(h, 1, 'session/load', { cwd, sessionId: sess.id });
+      const res = await waitFor<any>(h, (m) => m.id === 1);
+      expect(res.error).toBeUndefined();
+      expect(res.result.sessionId).toBe(sess.id);
+
+      const replayed = h.messages
+        .filter((m) => m.method === 'session/update')
+        .map((m) => m.params?.content?.text ?? '')
+        .join('');
+      expect(replayed).toContain('LOAD-HISTORY-USER');
+      expect(replayed).toContain('LOAD-HISTORY-ASSISTANT');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('session/fork 分叉出可 load 的会话，session/delete 能永久删除', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'acp-fork-'));
+    const store = new SessionStore(dir);
+    try {
+      const cwd = process.cwd();
+      const source = store.create(cwd, 'test-model');
+      source.messages = [stored({ role: 'user', content: 'FORK-SOURCE' }, { kind: 'user' })];
+      const sourceEvents: WireEvent[] = source.messages.map((m) => ({
+        type: 'context.append_message',
+        ts: new Date().toISOString(),
+        message: m,
+      }));
+      store.appendWire(cwd, source.id, sourceEvents);
+      store.save(source);
+
+      const h = startHarness(store);
+      harnesses.push(h);
+      send(h, 1, 'session/fork', { cwd, sessionId: source.id });
+      const forked = await waitFor<any>(h, (m) => m.id === 1);
+      expect(forked.error).toBeUndefined();
+      const forkId = String(forked.result.sessionId);
+      expect(forkId).not.toBe(source.id);
+
+      const loaded = store.load(cwd, forkId);
+      expect(loaded).not.toBeNull();
+      expect(loaded?.forkedFrom).toBe(source.id);
+      expect(loaded?.messages.length).toBe(1);
+
+      send(h, 2, 'session/delete', { cwd, sessionId: forkId });
+      const deleted = await waitFor<any>(h, (m) => m.id === 2);
+      expect(deleted.error).toBeUndefined();
+      expect(store.load(cwd, forkId)).toBeNull();
+
+      send(h, 3, 'session/delete', { cwd, sessionId: 'nope' });
+      const missing = await waitFor<any>(h, (m) => m.id === 3);
+      expect(missing.error).toBeDefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

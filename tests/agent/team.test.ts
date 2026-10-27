@@ -16,8 +16,9 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
 import { TeamMode } from '../../src/agent/team/mode.js';
 import { normalizeScope, scopeMatches, TeamStore } from '../../src/agent/team/store.js';
-import { addWorktree, branchTip, linkSharedNodeModules } from '../../src/agent/team/git.js';
-import { workerBriefing } from '../../src/tools/team.js';
+import { addWorktree, branchTip, linkSharedNodeModules, typecheck, typecheckNodeCommand } from '../../src/agent/team/git.js';
+import { teamCancelTool, teamSendTool, teamSpawnTool, teamStatusTool, workerBriefing } from '../../src/tools/team.js';
+import type { ToolContext } from '../../src/tools/types.js';
 import { wrapWriteGuard } from '../../src/agent/subagent/runner.js';
 
 const run = promisify(execFile);
@@ -182,6 +183,23 @@ describe('TeamStore.spawn 依赖门控', () => {
     await expect(store.spawn('M1', 'worker-M1-r3')).rejects.toThrow('不能启动');
   });
 
+  it('真实 session 只回填当前 attempt，新执行代次清除旧身份', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.plan([{ title: 'a', kind: 'build', scope: ['src/**'], deps: [] }]);
+    await store.spawn('M1', 'worker-M1');
+    expect(await store.setOwnerSession('M1', 1, 'session-1')).toBe(true);
+    expect((await store.load()).missions[0]!.ownerSessionId).toBe('session-1');
+
+    await store.setStatus('M1', 'completed');
+    await store.spawn('M1', 'worker-M1-r2');
+    expect((await store.load()).missions[0]!.ownerSessionId).toBeUndefined();
+    expect(await store.setOwnerSession('M1', 1, 'stale-session')).toBe(false);
+    expect(await store.setOwnerSession('M1', 2, 'session-2')).toBe(true);
+    expect((await store.load()).missions[0]!.ownerSessionId).toBe('session-2');
+  });
+
   it('blocked 任务可重派（respawn）：状态回 active；merged 仍拒绝', async () => {
     const repo = await makeRepo();
     const store = new TeamStore(join(repo, '.teams'), repo);
@@ -197,6 +215,27 @@ describe('TeamStore.spawn 依赖门控', () => {
     // merged 仍拒绝
     await store.setStatus('M1', 'merged');
     await expect(store.spawn('M1', 'worker-M1-r3')).rejects.toThrow('不能启动');
+  });
+});
+
+describe('TeamStore ready queue', () => {
+  it('按计划顺序选择 ready 项，依赖 merged 后自动解锁，空队列不改状态', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.plan([
+      { title: 'first', kind: 'build', scope: ['src/a/**'], deps: [] },
+      { title: 'dependent', kind: 'build', scope: ['src/b/**'], deps: ['M1'] },
+      { title: 'independent', kind: 'build', scope: ['src/c/**'], deps: [] },
+    ]);
+    expect((await store.spawnNext())?.id).toBe('M1');
+    expect((await store.spawnNext())?.id).toBe('M3');
+    expect((await store.load()).missions[1]!.status).toBe('planned');
+    await store.setStatus('M1', 'merged');
+    expect((await store.spawnNext())?.id).toBe('M2');
+    const before = await store.load();
+    expect(await store.spawnNext()).toBeUndefined();
+    expect(await store.load()).toEqual(before);
   });
 });
 
@@ -227,6 +266,319 @@ describe('跨仓任务', () => {
     const store = await newTeamStore(elsewhere, undefined, repo);
     expect(store.repoRoot).toBe(resolve(repo));
     expect(store.dir).toBe(join(resolve(repo), '.teams'));
+  });
+});
+
+describe('TeamStore 状态并发', () => {
+  it('并发 worker 完成更新不会互相覆盖', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.plan([
+      { title: 'a', kind: 'build', scope: ['src/a/**'], deps: [] },
+      { title: 'b', kind: 'build', scope: ['src/b/**'], deps: [] },
+    ]);
+    await store.spawn('M1', 'worker-M1');
+    await store.spawn('M2', 'worker-M2');
+    // 拉长两次读取窗口，稳定复现「两个回调都读到旧 state，后写覆盖先写」。
+    const other = new TeamStore(join(repo, '.teams'), repo);
+    const originalLoad = store.load.bind(store);
+    const originalOtherLoad = other.load.bind(other);
+    store.load = async () => {
+      const state = await originalLoad();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return state;
+    };
+    other.load = async () => {
+      const state = await originalOtherLoad();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return state;
+    };
+    await Promise.all([store.setStatus('M1', 'completed'), other.setStatus('M2', 'completed')]);
+    const state = await store.load();
+    expect(state.missions.find((m) => m.id === 'M1')?.status).toBe('completed');
+    expect(state.missions.find((m) => m.id === 'M2')?.status).toBe('completed');
+  });
+
+  it('两个真实进程同时更新不同任务也不丢状态', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.plan([
+      { title: 'a', kind: 'build', scope: ['src/a/**'], deps: [] },
+      { title: 'b', kind: 'build', scope: ['src/b/**'], deps: [] },
+    ]);
+    await store.spawn('M1', 'worker-M1');
+    await store.spawn('M2', 'worker-M2');
+    const childScript = `
+      (async () => {
+        const { TeamStore } = await import('./src/agent/team/store.ts');
+        const store = new TeamStore(process.env.TEAM_DIR, process.env.TEAM_REPO);
+        const original = store.load.bind(store);
+        store.load = async () => {
+          const state = await original();
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          return state;
+        };
+        await store.setStatus(process.env.MISSION_ID, 'completed');
+      })().catch((error) => { console.error(error); process.exitCode = 1; });
+    `;
+    await Promise.all(['M1', 'M2'].map((missionId) => run(
+      process.execPath,
+      ['--import', 'tsx', '-e', childScript],
+      {
+        cwd: process.cwd(),
+        env: { ...process.env, TEAM_DIR: store.dir, TEAM_REPO: repo, MISSION_ID: missionId },
+        timeout: 20_000,
+      },
+    )));
+    const state = await store.load();
+    expect(state.missions.find((m) => m.id === 'M1')?.status).toBe('completed');
+    expect(state.missions.find((m) => m.id === 'M2')?.status).toBe('completed');
+  });
+
+  it('崩溃遗留的死 PID 状态锁会自动回收', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.plan([{ title: 'a', kind: 'build', scope: ['src/a/**'], deps: [] }]);
+    const lockPath = join(store.dir, 'state.lock');
+    await writeFile(lockPath, JSON.stringify({ pid: 2 ** 22 + 99999, token: 'dead' }));
+    await store.setStatus('M1', 'completed');
+    expect((await store.load()).missions[0]!.status).toBe('completed');
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  it('rework 后旧 attempt 回调被忽略，当前 attempt 才能更新', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.plan([{ title: 'a', kind: 'build', scope: ['src/a/**'], deps: [] }]);
+    const first = await store.spawn('M1', 'worker-M1-r1');
+    const firstAttempt = first.attempt ?? 0;
+    await store.setStatus('M1', 'completed');
+    const second = await store.spawn('M1', 'worker-M1-r2');
+    const secondAttempt = second.attempt ?? 0;
+    expect(secondAttempt).toBe(firstAttempt + 1);
+    expect(await store.setStatusIfAttempt('M1', firstAttempt, 'completed')).toBe(false);
+    let state = await store.load();
+    expect(state.missions[0]!.status).toBe('active');
+    expect(state.missions[0]!.attempt).toBe(secondAttempt);
+    expect(await store.setStatusIfAttempt('M1', secondAttempt, 'completed')).toBe(true);
+    state = await store.load();
+    expect(state.missions[0]!.status).toBe('completed');
+  });
+
+  it('merged 与 closed 都是不可被普通操作逆转的终态', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.plan([{ title: 'a', kind: 'build', scope: ['src/a/**'], deps: [] }]);
+    await store.setStatus('M1', 'merged');
+    await expect(store.setStatus('M1', 'completed')).rejects.toThrow('已 merged');
+    await store.markClosed();
+    await expect(store.spawn('M1', 'worker-M1')).rejects.toThrow('已关闭');
+    await expect(store.plan([{ title: 'b', kind: 'build', scope: ['src/b/**'], deps: [] }])).rejects.toThrow('已关闭');
+    await expect(store.merge('M1', '0'.repeat(40))).rejects.toThrow('已关闭');
+  });
+});
+
+describe('team_spawn 异常收敛', () => {
+  async function setup() {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.plan([{ title: 'a', kind: 'build', scope: ['src/a/**'], deps: [] }]);
+    const mode = new TeamMode();
+    mode.activate(store);
+    return { repo, store, mode };
+  }
+
+  it('worker Promise 拒绝：后台返回失败且任务标 blocked', async () => {
+    const { repo, store, mode } = await setup();
+    let run: Promise<{ output: string; ok: boolean }> | undefined;
+    let spawnedMission: string | undefined;
+    const background = {
+      startTask: (_label: string, task: Promise<{ output: string; ok: boolean }> | (() => Promise<{ output: string; ok: boolean }>)) => {
+        run = typeof task === 'function' ? task() : task;
+        return 'task-1';
+      },
+    };
+    const ctx = {
+      cwd: repo,
+      depth: 0,
+      team: mode,
+      background,
+      runSubagent: async (req: { teamMissionId?: string }) => {
+        spawnedMission = req.teamMissionId;
+        throw new Error('worker boom');
+      },
+    } as unknown as ToolContext;
+    const result = await teamSpawnTool.execute({ mission_id: 'M1', prompt: 'do work' }, ctx);
+    expect(result.isError).toBe(false);
+    expect(run).toBeDefined();
+    expect((await run!).ok).toBe(false);
+    expect(spawnedMission).toBe('M1');
+    const failed = (await store.load()).missions[0]!;
+    expect(failed.status).toBe('blocked');
+    expect(failed.backgroundTaskId).toBe('task-1');
+    expect(failed.statusDetail).toContain('worker boom');
+  });
+
+  it('worker 成功后回填真实 session id', async () => {
+    const { repo, store, mode } = await setup();
+    let run: Promise<{ output: string; ok: boolean }> | undefined;
+    const background = {
+      startTask: (_label: string, task: Promise<{ output: string; ok: boolean }> | (() => Promise<{ output: string; ok: boolean }>)) => {
+        run = typeof task === 'function' ? task() : task;
+        return 'task-1';
+      },
+    };
+    const ctx = {
+      cwd: repo,
+      depth: 0,
+      team: mode,
+      background,
+      runSubagent: async () => ({ summary: 'done', isError: false, sessionId: 'session-real-1' }),
+    } as unknown as ToolContext;
+    const result = await teamSpawnTool.execute({ mission_id: 'M1', prompt: 'do work' }, ctx);
+    expect(result.isError).toBe(false);
+    await run;
+    const mission = (await store.load()).missions[0]!;
+    expect(mission.status).toBe('completed');
+    expect(mission.ownerSessionId).toBe('session-real-1');
+    expect(mission.backgroundTaskId).toBe('task-1');
+    const status = await teamStatusTool.execute({}, ctx);
+    expect(status.content).toContain('session=session-real-1');
+    expect(status.content).toContain('task=task-1');
+  });
+
+  it('省略 mission id 且没有 ready 项时返回 no_ready_mission', async () => {
+    const { repo, store, mode } = await setup();
+    await store.setStatus('M1', 'active');
+    let started = false;
+    const ctx = {
+      cwd: repo,
+      depth: 0,
+      team: mode,
+      background: { hasCapacity: () => true, startTask: () => { started = true; return 'task-x'; } },
+      runSubagent: async () => ({ summary: 'unexpected', isError: false }),
+    } as unknown as ToolContext;
+    const result = await teamSpawnTool.execute({ prompt: 'auto' }, ctx);
+    expect(result.isError).toBe(false);
+    expect(result.content).toContain('no_ready_mission');
+    expect(started).toBe(false);
+  });
+
+  it('后台容量预检满员时不创建任务执行，planned 与 attempt 保持不变', async () => {
+    const { repo, store, mode } = await setup();
+    let started = false;
+    const ctx = {
+      cwd: repo,
+      depth: 0,
+      team: mode,
+      background: { hasCapacity: () => false, startTask: () => { started = true; throw new Error('unexpected'); } },
+      runSubagent: async () => { started = true; return { summary: 'unexpected', isError: false }; },
+    } as unknown as ToolContext;
+    const result = await teamSpawnTool.execute({ prompt: 'auto' }, ctx);
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain('容量已满');
+    expect(started).toBe(false);
+    const mission = (await store.load()).missions[0]!;
+    expect(mission.status).toBe('planned');
+    expect(mission.attempt ?? 0).toBe(0);
+  });
+
+  it('容量在预检后被抢占时完整回滚 spawn，而不是标 blocked', async () => {
+    const { repo, store, mode } = await setup();
+    let started = false;
+    const ctx = {
+      cwd: repo,
+      depth: 0,
+      team: mode,
+      background: {
+        hasCapacity: () => true,
+        startTask: () => { throw new Error('后台任务已达上限（1），请先等待或停止部分任务。'); },
+      },
+      runSubagent: async () => { started = true; return { summary: 'unexpected', isError: false }; },
+    } as unknown as ToolContext;
+    const result = await teamSpawnTool.execute({ prompt: 'auto' }, ctx);
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain('恢复启动前状态');
+    expect(started).toBe(false);
+    const mission = (await store.load()).missions[0]!;
+    expect(mission.status).toBe('planned');
+    expect(mission.attempt ?? 0).toBe(0);
+    expect(mission.startedAt).toBeUndefined();
+    expect(mission.baseCommit).toBeUndefined();
+  });
+
+  it('后台登记失败：不启动 worker 且恢复为 blocked', async () => {
+    const { repo, store, mode } = await setup();
+    let started = false;
+    const background = { startTask: () => { throw new Error('background full'); } };
+    const ctx = {
+      cwd: repo,
+      depth: 0,
+      team: mode,
+      background,
+      runSubagent: async () => {
+        started = true;
+        return { summary: '不应启动', isError: false };
+      },
+    } as unknown as ToolContext;
+    const result = await teamSpawnTool.execute({ mission_id: 'M1', prompt: 'do work' }, ctx);
+    expect(result.isError).toBe(true);
+    expect(started).toBe(false);
+    expect((await store.load()).missions[0]!.status).toBe('blocked');
+  });
+});
+
+describe('team_cancel', () => {
+  it('active 任务通过后台 task id 停止，并记录取消诊断', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.plan([{ title: 'a', kind: 'build', scope: ['src/a/**'], deps: [] }]);
+    const mode = new TeamMode();
+    mode.activate(store);
+    let stopped = '';
+    const background = {
+      hasCapacity: () => true,
+      startTask: (_label: string, _task: unknown) => 'task-cancel-1',
+      stop: (id: string) => { stopped = id; return true; },
+    };
+    const ctx = {
+      cwd: repo,
+      depth: 0,
+      team: mode,
+      background,
+      runSubagent: () => new Promise(() => undefined),
+    } as unknown as ToolContext;
+    const spawned = await teamSpawnTool.execute({ mission_id: 'M1', prompt: 'work' }, ctx);
+    expect(spawned.isError).toBe(false);
+    expect((await store.load()).missions[0]!.backgroundTaskId).toBe('task-cancel-1');
+    const cancelled = await teamCancelTool.execute({ mission_id: 'M1' }, ctx);
+    expect(cancelled.isError).toBe(false);
+    expect(stopped).toBe('task-cancel-1');
+    const mission = (await store.load()).missions[0]!;
+    expect(mission.status).toBe('blocked');
+    expect(mission.statusDetail).toContain('team_cancel');
+  });
+
+  it('后台任务已不存在时只收敛状态，不谎报旧 worker 已停止', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.plan([{ title: 'a', kind: 'build', scope: ['src/a/**'], deps: [] }]);
+    await store.spawn('M1', 'worker-M1');
+    const mode = new TeamMode();
+    mode.activate(store);
+    const ctx = { cwd: repo, depth: 0, team: mode, background: { stop: () => false } } as unknown as ToolContext;
+    const result = await teamCancelTool.execute({ mission_id: 'M1' }, ctx);
+    expect(result.isError).toBe(false);
+    expect(result.content).toContain('不能据此断言');
+    expect((await store.load()).missions[0]!.status).toBe('blocked');
   });
 });
 
@@ -261,17 +613,99 @@ describe('TeamStore.merge 五道门', () => {
     await expect(store.merge('M1', tip)).rejects.toThrow('门⑤');
   });
 
+  it('同仓两个任务并发收编：均成功落盘且不丢状态', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.plan([
+      { title: 'a', kind: 'build', scope: ['src/a/**'], deps: [] },
+      { title: 'b', kind: 'build', scope: ['src/b/**'], deps: [] },
+    ]);
+    const m1 = await store.spawn('M1', 'worker-M1');
+    const m2 = await store.spawn('M2', 'worker-M2');
+    await commitInWorktree(store.worktreePath(m1), 'src/a/a.ts', 'export const a = 1;\n');
+    await commitInWorktree(store.worktreePath(m2), 'src/b/b.ts', 'export const b = 1;\n');
+    await store.setStatus('M1', 'completed');
+    await store.setStatus('M2', 'completed');
+    const [tip1, tip2] = await Promise.all([branchTip(repo, m1.branch), branchTip(repo, m2.branch)]);
+    // 用两个 store 实例模拟协调者与恢复会话同时收编，绕开同实例的调用习惯。
+    const other = new TeamStore(store.dir, repo);
+    const results = await Promise.allSettled([
+      store.merge('M1', tip1),
+      other.merge('M2', tip2),
+    ]);
+    expect(results.map((r) => r.status === 'rejected' ? r.reason.message : r.status)).toEqual(['fulfilled', 'fulfilled']);
+    const state = await store.load();
+    expect(state.missions.map((m) => m.status)).toEqual(['merged', 'merged']);
+    expect(await readFile(join(repo, 'src/a/a.ts'), 'utf8')).toContain('export const a');
+    expect(await readFile(join(repo, 'src/b/b.ts'), 'utf8')).toContain('export const b');
+  });
+
   it('正常合并：文件落回基准分支，任务置 merged', async () => {
     const { repo, store, wt } = await setupMission();
     await commitInWorktree(wt, join('src', 'data', 'a.ts'), 'export const x = 1;\n');
     await store.setStatus('M1', 'completed');
     const branch = (await store.load()).missions[0].branch;
     const tip = await branchTip(repo, branch);
-    const { conflictsWith } = await store.merge('M1', tip);
+    // 自动化合并不得调用编辑器；若误删 --no-edit，这个不存在编辑器会让回归测试直接失败。
+    const previousEditor = process.env.GIT_EDITOR;
+    process.env.GIT_EDITOR = 'definitely-not-a-real-editor';
+    let conflictsWith: string[] = [];
+    try {
+      ({ conflictsWith } = await store.merge('M1', tip));
+    } finally {
+      if (previousEditor === undefined) delete process.env.GIT_EDITOR;
+      else process.env.GIT_EDITOR = previousEditor;
+    }
     expect(conflictsWith).toEqual([]);
     expect((await store.load()).missions[0].status).toBe('merged');
     const merged = await readFile(join(repo, 'src', 'data', 'a.ts'), 'utf8');
     expect(merged).toContain('export const x');
+  });
+
+  it('base 前进并 rebase 后仍只审 worker 改动，baseCommit 仅保留 spawn 审计锚点', async () => {
+    const { repo, store, wt } = await setupMission();
+    const spawned = (await store.load()).missions[0]!;
+    const initialBase = spawned.baseCommit;
+    expect(initialBase).toBe(await branchTip(repo, spawned.baseBranch!));
+
+    await commitInWorktree(wt, join('src', 'data', 'a.ts'), 'export const x = 1;\n');
+    await commitInWorktree(repo, 'base-only.txt', 'base advanced\n');
+    await git(wt, ['rebase', spawned.baseBranch!]);
+    await store.setStatus('M1', 'completed');
+    const tip = await branchTip(repo, spawned.branch);
+    await store.merge('M1', tip);
+
+    const merged = (await store.load()).missions[0]!;
+    expect(merged.status).toBe('merged');
+    expect(merged.baseCommit).toBe(initialBase);
+    expect(await readFile(join(repo, 'src', 'data', 'a.ts'), 'utf8')).toContain('export const x');
+    expect(await readFile(join(repo, 'base-only.txt'), 'utf8')).toBe('base advanced\n');
+  });
+
+  it('进程崩溃遗留 merging 且 base 未含 tip 时恢复 completed', async () => {
+    const { store, wt } = await setupMission();
+    await commitInWorktree(wt, join('src', 'data', 'a.ts'), 'export const x = 1;\n');
+    await store.setStatus('M1', 'completed');
+    await store.setStatus('M1', 'merging');
+    const recovered = await store.recoverInterruptedMerge('M1');
+    expect(recovered.status).toBe('completed');
+    const mission = (await store.load()).missions[0]!;
+    expect(mission.status).toBe('completed');
+    expect(mission.statusDetail).toContain('未包含');
+  });
+
+  it('进程崩溃发生在 Git 合入后时按 base 事实修正为 merged', async () => {
+    const { repo, store, wt } = await setupMission();
+    await commitInWorktree(wt, join('src', 'data', 'a.ts'), 'export const x = 1;\n');
+    await store.setStatus('M1', 'completed');
+    const branch = (await store.load()).missions[0]!.branch;
+    await git(repo, ['merge', '--no-ff', '--no-edit', branch]);
+    await store.setStatus('M1', 'merging');
+    const recovered = await store.recoverInterruptedMerge('M1');
+    expect(recovered.status).toBe('merged');
+    expect(recovered.detail).toContain('worktree 未自动清理');
+    expect((await store.load()).missions[0]!.status).toBe('merged');
   });
 
   it('依赖未并（门④）拒绝：M2 deps M1 未 merged 时 M2 不能合', async () => {
@@ -407,6 +841,37 @@ describe('TeamStore.merge 五道门', () => {
       await writeFile(join(bin, 'tsc'), body);
     }
 
+    it('typecheck 运行时不使用 SEA 的 process.execPath', () => {
+      const keys = ['STEP_CODE_NODE', 'npm_node_execpath', 'NODE'];
+      const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+      try {
+        for (const key of keys) delete process.env[key];
+        expect(typecheckNodeCommand()).toBe('node');
+        process.env.STEP_CODE_NODE = process.execPath;
+        expect(typecheckNodeCommand()).toBe(process.execPath);
+      } finally {
+        for (const key of keys) {
+          if (previous[key] === undefined) delete process.env[key];
+          else process.env[key] = previous[key];
+        }
+      }
+    });
+
+    it('Node 不可用时返回可操作的运行时错误', async () => {
+      const { wt } = await setupMission();
+      await plantFakeTsc(wt, true);
+      const previous = process.env.STEP_CODE_NODE;
+      process.env.STEP_CODE_NODE = join(wt, 'missing-node');
+      try {
+        const result = await typecheck(wt);
+        expect(result.ok).toBe(false);
+        expect(result.detail).toContain('STEP_CODE_NODE');
+      } finally {
+        if (previous === undefined) delete process.env.STEP_CODE_NODE;
+        else process.env.STEP_CODE_NODE = previous;
+      }
+    });
+
     it('build 任务 typecheck 失败 → merge 拒绝', async () => {
       const { repo, store, wt } = await setupMission();
       await commitInWorktree(wt, join('src', 'data', 'a.ts'), 'export const x = 1;\n'); // 过门〇/门⑤
@@ -414,6 +879,7 @@ describe('TeamStore.merge 五道门', () => {
       await store.setStatus('M1', 'completed');
       const tip = await branchTip(repo, (await store.load()).missions[0].branch);
       await expect(store.merge('M1', tip)).rejects.toThrow('typecheck');
+      expect((await store.load()).missions[0]!.status).toBe('completed');
     });
 
     it('build 任务 typecheck 失败 + force → 绕过本门正常合并', async () => {
@@ -453,6 +919,86 @@ describe('TeamStore.merge 五道门', () => {
       expect(typecheckSkipped).toBe(true);
     });
 
+    it('挂起的 tsc → merge 在超时后拒绝，而不是无限等待', async () => {
+      const { repo, store, wt } = await setupMission();
+      await commitInWorktree(wt, join('src', 'data', 'a.ts'), 'export const x = 1;\n');
+      const bin = join(wt, 'node_modules', 'typescript', 'bin');
+      await mkdir(bin, { recursive: true });
+      await writeFile(join(wt, 'tsconfig.json'), '{ "include": ["src"] }\n');
+      await writeFile(join(bin, 'tsc'), 'setInterval(() => {}, 1000);\n');
+      await store.setStatus('M1', 'completed');
+      const tip = await branchTip(repo, (await store.load()).missions[0].branch);
+      await expect(store.merge('M1', tip, false, 50)).rejects.toThrow('typecheck 超时（50ms）');
+    });
+
+    it('挂起的 typecheck 可被用户中断，不进入 force 或冲突误报', async () => {
+      const { repo, store, wt } = await setupMission();
+      await commitInWorktree(wt, join('src', 'data', 'a.ts'), 'export const x = 1;\n');
+      const bin = join(wt, 'node_modules', 'typescript', 'bin');
+      await mkdir(bin, { recursive: true });
+      await writeFile(join(wt, 'tsconfig.json'), '{ "include": ["src"] }\n');
+      await writeFile(join(bin, 'tsc'), 'setInterval(() => {}, 1000);\n');
+      await store.setStatus('M1', 'completed');
+      const tip = await branchTip(repo, (await store.load()).missions[0].branch);
+      const controller = new AbortController();
+      const pending = store.merge('M1', tip, true, undefined, controller.signal);
+      const timer = setTimeout(() => controller.abort(), 50);
+      try {
+        await expect(pending).rejects.toThrow('中断');
+        expect((await store.load()).missions[0]!.status).toBe('completed');
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+
+    it('慢 typecheck 在状态锁外执行：其他任务可更新，merging 与 teardown 受保护', async () => {
+      const repo = await makeRepo();
+      const store = new TeamStore(join(repo, '.teams'), repo);
+      await store.init();
+      await store.plan([
+        { title: 'merge-a', kind: 'build', scope: ['src/a/**'], deps: [] },
+        { title: 'other-b', kind: 'build', scope: ['src/b/**'], deps: [] },
+      ]);
+      const m1 = await store.spawn('M1', 'worker-M1');
+      await store.spawn('M2', 'worker-M2');
+      const wt = store.worktreePath(m1);
+      await commitInWorktree(wt, 'src/a/a.ts', 'export const a = 1;\n');
+      const bin = join(wt, 'node_modules', 'typescript', 'bin');
+      await mkdir(bin, { recursive: true });
+      await writeFile(join(wt, 'tsconfig.json'), '{ "include": ["src"] }\n');
+      await writeFile(join(bin, 'tsc'), 'setTimeout(() => process.exit(0), 1500);\n');
+      await store.setStatus('M1', 'completed');
+      const tip = await branchTip(repo, m1.branch);
+      const pending = store.merge('M1', tip);
+
+      const deadline = Date.now() + 3_000;
+      while ((await store.load()).missions[0]!.status !== 'merging') {
+        if (Date.now() >= deadline) throw new Error('等待 merging 超时');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const updateStarted = Date.now();
+      const update = store.setStatus('M2', 'blocked');
+      const observedUpdate = update.then(() => {
+        const updateMs = Date.now() - updateStarted;
+        if (process.env.TEAM_BENCH === '1') console.log(`TEAM_BENCH ${JSON.stringify({ mergeStateUpdateMs: updateMs })}`);
+        return 'updated';
+      });
+      const outcome = await Promise.race([
+        observedUpdate,
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 500)),
+      ]);
+      if (outcome !== 'updated') {
+        await pending;
+        await update;
+      }
+      expect(outcome).toBe('updated');
+      await expect(store.setStatus('M1', 'blocked')).rejects.toThrow('merging');
+      await expect(store.markClosed()).rejects.toThrow('merging');
+      await pending;
+      expect((await store.load()).missions[0]!.status).toBe('merged');
+      expect((await store.load()).missions[1]!.status).toBe('blocked');
+    });
+
     it('假 tsc 通过 → merge 正常，不标记 skipped', async () => {
       const { repo, store, wt } = await setupMission();
       await commitInWorktree(wt, join('src', 'data', 'a.ts'), 'export const x = 1;\n');
@@ -463,6 +1009,93 @@ describe('TeamStore.merge 五道门', () => {
       const { conflictsWith, typecheckSkipped } = await store.merge('M1', tip);
       expect(conflictsWith).toEqual([]);
       expect(typecheckSkipped).toBeUndefined();
+    });
+  });
+
+  describe('任务级 verify', () => {
+    it('verify 成功才合并，并保留已执行语义', async () => {
+      const repo = await makeRepo();
+      const store = new TeamStore(join(repo, '.teams'), repo);
+      await store.init();
+      await store.plan([{ title: 'a', kind: 'build', scope: ['src/a/**'], deps: [], verify: 'node -e "process.exit(0)"' }]);
+      const mission = await store.spawn('M1', 'worker-M1');
+      const wt = store.worktreePath(mission);
+      await commitInWorktree(wt, 'src/a/a.ts', 'export const a = 1;\n');
+      await store.setStatus('M1', 'completed');
+      const result = await store.merge('M1', await branchTip(repo, mission.branch));
+      expect(result.verifySkipped).toBeUndefined();
+      expect((await store.load()).missions[0]!.status).toBe('merged');
+    });
+
+    it('verify 失败即使 force 也拒绝 merged，并保留失败诊断', async () => {
+      const repo = await makeRepo();
+      const store = new TeamStore(join(repo, '.teams'), repo);
+      await store.init();
+      await store.plan([{ title: 'a', kind: 'build', scope: ['src/a/**'], deps: [], verify: 'node -e "process.stderr.write(\'verify boom\');process.exit(1)"' }]);
+      const mission = await store.spawn('M1', 'worker-M1');
+      const wt = store.worktreePath(mission);
+      await commitInWorktree(wt, 'src/a/a.ts', 'export const a = 1;\n');
+      await store.setStatus('M1', 'completed');
+      const tip = await branchTip(repo, mission.branch);
+      await expect(store.merge('M1', tip, true)).rejects.toThrow('不豁免');
+      const after = (await store.load()).missions[0]!;
+      expect(after.status).toBe('completed');
+      expect(after.statusDetail).toContain('verify boom');
+      expect(await exists(join(repo, 'src', 'a', 'a.ts'))).toBe(false);
+    });
+
+    it('survey 不允许配置 verify，避免静默跳过验收声明', async () => {
+      const repo = await makeRepo();
+      const store = new TeamStore(join(repo, '.teams'), repo);
+      await store.init();
+      await expect(store.plan([{ title: 's', kind: 'survey', scope: [], deps: [], verify: 'node -e "process.exit(0)"' }])).rejects.toThrow('只允许 build');
+    });
+
+    it('取消 verify 会终止整棵进程树并恢复 completed', async () => {
+      const repo = await makeRepo();
+      const store = new TeamStore(join(repo, '.teams'), repo);
+      await store.init();
+      await store.plan([{ title: 'a', kind: 'build', scope: ['src/a/**'], deps: [], verify: 'node verify-tree.js' }]);
+      const mission = await store.spawn('M1', 'worker-M1');
+      const wt = store.worktreePath(mission);
+      await commitInWorktree(wt, 'src/a/a.ts', 'export const a = 1;\n');
+      await writeFile(
+        join(wt, 'verify-tree.js'),
+        "const { spawn } = require('node:child_process');\n" +
+          "const { writeFileSync } = require('node:fs');\n" +
+          "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });\n" +
+          "writeFileSync('verify-child.pid', String(child.pid));\n" +
+          'setInterval(() => {}, 1000);\n',
+      );
+      await store.setStatus('M1', 'completed');
+      const controller = new AbortController();
+      const pending = store.merge('M1', await branchTip(repo, mission.branch), true, undefined, controller.signal);
+      let childPid = 0;
+      try {
+        const deadline = Date.now() + 3_000;
+        while (childPid === 0) {
+          if (await exists(join(wt, 'verify-child.pid'))) {
+            childPid = Number(await readFile(join(wt, 'verify-child.pid'), 'utf8'));
+            break;
+          }
+          if (Date.now() >= deadline) throw new Error('verify 子进程未及时启动');
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        controller.abort();
+        await expect(pending).rejects.toThrow('verify');
+        expect((await store.load()).missions[0]!.status).toBe('completed');
+
+        let alive = true;
+        const exitDeadline = Date.now() + 3_000;
+        while (Date.now() < exitDeadline) {
+          try { process.kill(childPid, 0); } catch { alive = false; break; }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        expect(alive).toBe(false);
+      } finally {
+        controller.abort();
+        await pending.catch(() => undefined);
+      }
     });
   });
 });
@@ -547,6 +1180,53 @@ describe('信箱', () => {
     const all = await store.inbox('team');
     expect(all).toHaveLength(2);
   });
+
+  it('同一发件人重复主题保留两条，并按实际发送时间 newest-first', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.send('worker-M1', 'worker-M2', '进展', '第一条');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await store.send('worker-M1', 'worker-M2', '进展', '第二条');
+    const messages = await store.inbox('worker-M2');
+    expect(messages.map((m) => m.body)).toEqual(['第二条', '第一条']);
+  });
+
+  it('frontmatter 字段拒绝换行，worker 不能伪造发件身份', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await expect(store.send('worker-M1', 'team', 'bad\nsubject', 'x')).rejects.toThrow('非空单行');
+    expect(await store.inbox('team')).toEqual([]);
+
+    const mode = new TeamMode();
+    mode.activate(store);
+    const workerCtx = { cwd: repo, depth: 1, team: mode, teamMissionId: 'M1' } as ToolContext;
+    const spoof = await teamSendTool.execute({ from: 'team', to: 'team', subject: 'spoof', body: 'x' }, workerCtx);
+    expect(spoof.isError).toBe(true);
+    expect(spoof.content).toContain('不能冒充');
+    const sent = await teamSendTool.execute({ to: 'team', subject: 'real', body: 'hello' }, workerCtx);
+    expect(sent.isError).toBe(false);
+    const messages = await store.inbox('team');
+    expect(messages).toHaveLength(1);
+    expect(messages[0]!.from).toBe('worker-M1');
+
+    const coordinatorCtx = { cwd: repo, depth: 0, team: mode } as ToolContext;
+    const fromTeam = await teamSendTool.execute({ to: 'worker-M1', subject: 'reply', body: 'ok' }, coordinatorCtx);
+    expect(fromTeam.isError).toBe(false);
+    expect((await store.inbox('worker-M1'))[0]!.from).toBe('team');
+  });
+
+  it('同一发件人重复主题也保留两条消息', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.send('worker-M1', 'worker-M2', '进展', '第一条');
+    await store.send('worker-M1', 'worker-M2', '进展', '第二条');
+    const messages = await store.inbox('worker-M2');
+    expect(messages).toHaveLength(2);
+    expect(messages.map((m) => m.body).sort()).toEqual(['第一条', '第二条']);
+  });
 });
 
 describe('teardown', () => {
@@ -568,6 +1248,22 @@ describe('teardown', () => {
     // 档案目录还在
     const state = await readFile(join(repo, '.teams', 'state.json'), 'utf8');
     expect(state).toContain('"missions"');
+  });
+
+  it('清理失败会返回保留原因，不静默伪装成已清理', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    await store.plan([{ title: 'a', kind: 'build', scope: ['src/a/**'], deps: [] }]);
+    await store.spawn('M1', 'worker-M1');
+    const notAWorktree = join(repo, 'not-a-worktree');
+    await writeFile(notAWorktree, 'io target\n');
+    // 让 Git 的状态检查在已存在路径上失败，覆盖原先 catch 全吞的分支。
+    store.worktreePath = () => notAWorktree;
+    const result = await store.teardown(false);
+    expect(result.removed).toHaveLength(0);
+    expect(result.kept).toHaveLength(1);
+    expect(result.kept[0]).toContain('清理失败');
   });
 
   it('退出即标记关闭：resume 不复活，init 重进清标记且状态保留', async () => {
@@ -715,6 +1411,23 @@ describe('TeamMode', () => {
     const gone = new TeamMode();
     await gone.restore({ dir: join(repo, '.teams-gone'), repoRoot: repo });
     expect(gone.active).toBe(false);
+  });
+
+  it('恢复已关闭或空快照时会停用旧 team 状态', async () => {
+    const repo = await makeRepo();
+    const store = new TeamStore(join(repo, '.teams'), repo);
+    await store.init();
+    const mode = new TeamMode();
+    const events: boolean[] = [];
+    mode.setOnChange((active) => events.push(active));
+    mode.activate(store);
+    const snapshot = mode.snapshot();
+    await store.markClosed();
+    await mode.restore(snapshot);
+    expect(mode.active).toBe(false);
+    await mode.restore(null);
+    expect(mode.active).toBe(false);
+    expect(events).toEqual([true, false]);
   });
 
   it('onChange：activate/deactivate/restore 都广播（状态栏徽标数据源）', async () => {

@@ -13,6 +13,8 @@ import {
   OVERFLOW_SHRINK_RATIOS,
   shouldCompact,
   shouldBlock,
+  isHeapPressure,
+  heapUsageRatio,
   usageTotalTokens,
   type CompactionThresholds,
 } from './compaction/compact.js';
@@ -28,6 +30,7 @@ import { runTurn, type StopReason } from './runTurn.js';
 import { emptyContinuationState, advanceContinuation, checkContinuationSafety } from './continuation.js';
 import { createRoundLoopDetector, fingerprintRound } from './roundLoop.js';
 import { EmissionGuard, runAdvisorReview } from './advisor/index.js';
+import { logError } from '../utils/logger.js';
 
 export type { AgentEvent } from './events.js';
 
@@ -220,8 +223,18 @@ async function maybeCompact(
   preserveThinking = false,
   systemPrompt?: string,
   tools?: unknown[],
+  force = false,
 ): Promise<CompactOutcome> {
-  if (!shouldCompact(usedTokens, thresholds)) return { acted: false, attemptedButFailed: false };
+  // force 用于「与 token 占用无关的压缩理由」：目前只有堆水位压力。
+  //
+  // 调用方在 `shouldBlock(...) || heapPressure` 时才进来，但本函数原先第一行
+  // 就用 shouldCompact 把门关上，于是堆压力路径成为空操作——token 占用低于
+  // triggerRatio 时直接返回，一次压缩都不做。这恰好是它要防的场景：注释写明
+  // 「历史上四次 OOM 有三次是在 token 占用不高时炸的」。
+  //
+  // 注意 force 不能只放过这道门，还要放过下面 afterMicro 那道：否则 micro 清了
+  // 一点旧工具结果就走，真正能把历史压小的 full 依旧被 token 阈值挡死。
+  if (!force && !shouldCompact(usedTokens, thresholds)) return { acted: false, attemptedButFailed: false };
   let acted = false;
   let attemptedButFailed = false;
   // micro 之前的估算基线，供下面按比例折算 usedTokens 用
@@ -251,7 +264,8 @@ async function maybeCompact(
     micro.clearedCount > 0 && estBefore > 0
       ? Math.round(usedTokens * (estimateTokens(messages) / estBefore))
       : usedTokens;
-  if (shouldCompact(afterMicro, thresholds)) {
+  // 与上面的 force 同理：堆压力要的是把历史压小，不能因为 token 低于阈值就只跑 micro。
+  if (force || shouldCompact(afterMicro, thresholds)) {
     const compacted = await fullCompact(
       compactionProvider ?? provider,
       messages,
@@ -362,6 +376,8 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
    */
   let compactionSaturated = false;
   let compactionCount = 0; // 本 turn 压缩次数，受 maxCompactionPerTurn 限制
+  // 堆压力未解除前，一次 full 压缩后不再反复发摘要；压力回落后重新允许。
+  let heapCompactionCoolingDown = false;
   let contState: ReturnType<typeof emptyContinuationState> | undefined;
   /**
    * 跨回合零进展检测器（循环外创建，每次 runAgent 自然归零）。
@@ -465,9 +481,21 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
         lastUsage !== undefined
           ? lastUsage.total + estimateTokens(messages.slice(lastUsage.measuredLength))
           : estimatedUsedWithFramework();
-      
-      // blockRatio 命中：强制阻塞压缩，不计入 maxCompactionPerTurn 限制
-      if (shouldBlock(preflightUsed, compaction)) {
+
+      // 堆水位压力：token 未达阈值但内存占用高时也触发压缩。
+      // 历史上四次 OOM 有三次是在 token 占用不高时炸的（base64 图片、SlicedString、
+      // 后台任务引用都不体现在 token 计数里）。持续高压只做一次尝试，避免每个
+      // 工具回合都重复摘要并继续裁掉旧上下文；压力解除后才重新允许。
+      const heapPressure = isHeapPressure();
+      if (!heapPressure) heapCompactionCoolingDown = false;
+      const compactForHeap = heapPressure && !heapCompactionCoolingDown;
+      if (compactForHeap) {
+        heapCompactionCoolingDown = true;
+        logError(`[loop] 堆水位压力触发压缩：使用率 ${(heapUsageRatio() * 100).toFixed(1)}%`);
+      }
+
+      // blockRatio 命中或新的堆压力：强制阻塞压缩，不计入 maxCompactionPerTurn 限制
+      if (shouldBlock(preflightUsed, compaction) || compactForHeap) {
         const outcome = await maybeCompact(
           provider,
           messages,
@@ -482,6 +510,10 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
           compaction?.preserveThinking ?? false,
           opts.system,
           toAnthropicTools(opts.allowedTools),
+          // 只有堆压力才 force：它是与 token 占用无关的压缩理由。
+          // 另一条 shouldBlock 路径不 force——blockRatio 高于 triggerRatio，
+          // shouldCompact 本来就成立，不需要绕门。
+          compactForHeap,
         );
         if (outcome.acted) {
           compactionCount++;
@@ -768,6 +800,9 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
             totalTokens: usageTotalTokens(outcome.usage),
             measuredLength: messages.length,
             billedDelta: billedTokens(outcome.usage),
+            ...(outcome.usage.output_tokens !== undefined && outcome.usage.output_tokens !== null
+              ? { outputTokens: outcome.usage.output_tokens }
+              : {}),
           };
         }
         const limit = provider.maxTokens;
@@ -822,6 +857,9 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
             totalTokens: usageTotalTokens(outcome.usage),
             measuredLength: messages.length,
             billedDelta: billedTokens(outcome.usage),
+            ...(outcome.usage.output_tokens !== undefined && outcome.usage.output_tokens !== null
+              ? { outputTokens: outcome.usage.output_tokens }
+              : {}),
           };
         }
         // 工具调用通道退化：模型把工具调用打成了纯文本，工具一个也没执行。
@@ -845,6 +883,9 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
             totalTokens: usageTotalTokens(outcome.usage),
             measuredLength: messages.length,
             billedDelta: billedTokens(outcome.usage),
+            ...(outcome.usage.output_tokens !== undefined && outcome.usage.output_tokens !== null
+              ? { outputTokens: outcome.usage.output_tokens }
+              : {}),
           };
         }
         // 跨回合零进展检测：在本轮 assistant + tool_result 完整落地后、下一回合继续前检查。

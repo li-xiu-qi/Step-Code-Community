@@ -1,4 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
+import { getHeapStatistics } from 'node:v8';
 import { DEFAULT_THINKING_LEVELS } from '../../config/config.js';
 import { isAbortError } from '../../provider/retry.js';
 import type { ChatProvider } from '../../provider/types.js';
@@ -133,7 +134,7 @@ export const USER_BLOCK_MAX_SHARE = 0.6;
  * 图片的 base64/stepref 字符数与其真实视觉 token 成本无关，按字符数算会严重高估（一张 1MB 图 ≈ 46 万"token"）。
  * 取一个贴近视觉 token 量级的常数，避免有图时 /compact 展示与兜底判断失真。
  */
-const PER_IMAGE_TOKENS = 1500;
+export const PER_IMAGE_TOKENS = 1500;
 
 /**
  * 文本 token 分桶估算：ASCII 字符约 4 个/token，非 ASCII（CJK/全角/emoji 等）约 1 个/token。
@@ -242,6 +243,48 @@ export function shouldBlock(usedTokens: number, t: CompactionThresholds): boolea
     usedTokens >= t.maxContextSize * t.blockRatio ||
     usedTokens + t.reservedTokens >= t.maxContextSize
   );
+}
+
+/**
+ * 堆水位压力比例：超过此值时即使 token 占用未达压缩阈值，也应主动压缩。
+ *
+ * 为什么需要这个：token 压缩阈值管的是「上下文窗口快满了」，但内存占用可以在
+ * token 远未达阈值时就已很高（base64 图片、SlicedString 父串、渲染缓存等都不
+ * 体现在 token 计数里）。历史上四次 OOM 有三次是在 token 占用不高时炸的。
+ *
+ * 70% 是保守值：留 30% 给 GC 和突发分配。撞到 90% 时 V8 开始 Ineffective
+ * mark-compacts，再往上就是 FATAL ERROR。
+ */
+export const HEAP_PRESSURE_RATIO = 0.7;
+
+/**
+ * 堆水位是否触发压力压缩。
+ *
+ * 与 shouldCompact 互补：shouldCompact 管 token 维度，这个管内存维度。
+ * 两者取或——任一触发就该压缩。
+ *
+ * 返回 false 的条件：拿不到堆统计（老 Node）、堆上限未知、或堆占用低于阈值。
+ * 任何异常都静默返回 false，不阻断正常流程。
+ */
+export function isHeapPressure(): boolean {
+  try {
+    const heap = getHeapStatistics();
+    if (heap.heap_size_limit <= 0) return false;
+    return heap.used_heap_size / heap.heap_size_limit >= HEAP_PRESSURE_RATIO;
+  } catch {
+    return false;
+  }
+}
+
+/** 当前堆使用率（0-1），用于日志和调试。拿不到返回 -1。 */
+export function heapUsageRatio(): number {
+  try {
+    const heap = getHeapStatistics();
+    if (heap.heap_size_limit <= 0) return -1;
+    return heap.used_heap_size / heap.heap_size_limit;
+  } catch {
+    return -1;
+  }
 }
 
 export interface MicroCompactResult {
@@ -656,6 +699,55 @@ export function createElisionMessage(omittedTokens: number): StoredMessage {
   return stored({ role: 'user', content: text }, { kind: 'injection' });
 }
 
+/**
+ * 兜底摘要：模型摘要不可用时，从被压缩的历史中提取关键信息生成确定性摘要。
+ *
+ * 不依赖模型调用，纯规则提取。提取内容：
+ * - 用户消息的前 200 字符（意图信号）
+ * - 工具调用的名称和参数前 100 字符（执行痕迹）
+ * - 消息总数和压缩位置（元信息）
+ *
+ * 这比「放弃压缩」好得多：上下文下降了，模型知道早期历史被清理了，
+ * 且保留了足够的痕迹让模型判断「早期做过什么」。
+ */
+function buildFallbackSummary(older: readonly StoredMessage[], cutoff: number): string {
+  const parts: string[] = [];
+  parts.push(`（模型摘要不可用，以下为确定性提取的早期对话痕迹。共 ${cutoff} 条消息被压缩。）`);
+
+  // 提取用户消息的意图信号（前 3 条非确认语用户消息）
+  const userIntents: string[] = [];
+  for (const sm of older) {
+    if (userIntents.length >= 3) break;
+    if (sm.origin.kind !== 'user' && sm.origin.kind !== 'user_verbatim') continue;
+    const text = extractUserText(sm.message.content).trim();
+    if (text === '' || isAckOnlyText(text)) continue;
+    userIntents.push(text.slice(0, 200));
+  }
+  if (userIntents.length > 0) {
+    parts.push('\n早期用户意图：');
+    for (const intent of userIntents) parts.push(`- ${intent}`);
+  }
+
+  // 提取工具调用痕迹（前 5 个不同的工具名）
+  const toolNames = new Set<string>();
+  for (const sm of older) {
+    if (toolNames.size >= 5) break;
+    const content = sm.message.content;
+    if (typeof content === 'string') continue;
+    for (const block of content) {
+      if (block.type === 'tool_use' && toolNames.size < 5) {
+        toolNames.add(block.name);
+      }
+    }
+  }
+  if (toolNames.size > 0) {
+    parts.push(`\n执行过的工具：${[...toolNames].join('、')}`);
+  }
+
+  parts.push('\n注意：以上为兜底提取，非模型生成的交接摘要。如需完整上下文，请查看会话历史文件。');
+  return parts.join('\n');
+}
+
 /** 摘要请求的 system prompt：定调「第一人称交接笔记」而非第三方报告。 */
 const SUMMARY_SYSTEM =
   '你正在为「未来的自己」写一份交接笔记：这段对话即将被清空，只有你写下的内容能延续。' +
@@ -899,9 +991,39 @@ export async function fullCompact(
       }
     }
   }
+  // 正常摘要与确定性兜底共用保真结构和占比守卫，失败路径不能绕过净收益约束。
+  const buildVerbatim = (): StoredMessage[] => selection.elided
+    ? [...selection.head, createElisionMessage(selection.omittedTokens), ...selection.tail]
+    : [...selection.head, ...selection.tail];
+  const verbatimCount = selection.head.length + selection.tail.length;
+  const verbatimTokens = estimateTokens([...selection.head, ...selection.tail]);
+  const worthKeeping = verbatimCount > 0 && verbatimTokens <= olderTokens * USER_BLOCK_MAX_SHARE;
+
   if (summary === undefined) {
-    logError(`[compaction] ${COMPACTION_MAX_RETRIES} 次尝试均未产出合格摘要，放弃本次压缩（历史原样保留）`);
-    return messages;
+    // 兜底压缩：模型摘要完全不可用（网络故障、模型返回空/极短、fake provider）时，
+    // 不放弃压缩。放弃意味着消息历史无限增长，最终撞上下文上限或 OOM。
+    // 用确定性截断替代：保留用户原话保真块 + 一条系统生成的占位摘要 + 最近消息。
+    // 这比「原样保留」好——上下文下降了，模型知道早期历史被清理了。
+    logError(`[compaction] ${COMPACTION_MAX_RETRIES} 次尝试均未产出合格摘要，启用兜底截断压缩`);
+    const fallbackSummary = buildFallbackSummary(older, cutoff);
+    const fbTodoWriteIdx = lastTodoWriteIndex(messages);
+    const fbTodoStale = fbTodoWriteIdx >= 0 && fbTodoWriteIdx < cutoff;
+    const fbTodoBlock = todos !== undefined ? renderTodoList(todos, { stale: fbTodoStale }) : "";
+    const fallbackText = [`[早期对话摘要（兜底截断）]
+${fallbackSummary}`, fbTodoBlock].filter((s) => s !== '').join('\n\n');
+    const candidate = [
+      ...(worthKeeping ? buildVerbatim() : []),
+      stored({ role: 'user', content: fallbackText }, { kind: 'compaction_summary' }),
+      stored({ role: 'assistant', content: '已了解上述摘要，继续。' }, { kind: 'assistant' }),
+      ...recent,
+    ];
+    // 小历史或兜底文本过长时，新增摘要与确认消息可能比删掉的正文还贵。
+    // 此时保留原引用，让上层按「未压缩」处理，不用负收益产物放大内存与 token 压力。
+    if (estimateTokens(candidate) >= estimateTokens(messages)) {
+      logError('[compaction] 兜底产物无净收益，保留原历史');
+      return messages;
+    }
+    return candidate;
   }
 
   // TODO 本体存独立 store（不占 messages），压缩不丢；把当前清单拼进摘要尾部，让压缩后模型立刻看到进度
@@ -926,13 +1048,8 @@ export async function fullCompact(
    * 摘要排在原话之后：模型读完原话序列，最后看到的是「怎么继续」，注意力落在行动上。
    */
   const build = (withVerbatim: boolean): StoredMessage[] => {
-    const verbatim = withVerbatim
-      ? selection.elided
-        ? [...selection.head, createElisionMessage(selection.omittedTokens), ...selection.tail]
-        : [...selection.head, ...selection.tail]
-      : [];
     return [
-      ...verbatim,
+      ...(withVerbatim ? buildVerbatim() : []),
       stored({ role: 'user', content: summaryText }, { kind: 'compaction_summary' }),
       stored({ role: 'assistant', content: '已了解上述摘要，继续。' }, { kind: 'assistant' }),
       ...recent,
@@ -942,10 +1059,6 @@ export async function fullCompact(
   // 净收益守卫：保真消息不该反过来主导被压缩段。被压缩段很小时（极端情形：只压掉两条消息，
   // 却把其中的用户原话整条搬出来），保真的成本会吃掉摘要省下的量，压缩退化成搬运。
   // 此时退回纯摘要形态。真实场景下 older 段动辄几万 token、用户原话占比很小，守卫不会触发。
-  const verbatimCount = selection.head.length + selection.tail.length;
-  const verbatimTokens = estimateTokens([...selection.head, ...selection.tail]);
-  const worthKeeping = verbatimCount > 0 && verbatimTokens <= olderTokens * USER_BLOCK_MAX_SHARE;
-
   return build(worthKeeping);
 }
 

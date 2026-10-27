@@ -257,6 +257,7 @@ export class OpenAiResponsesProvider implements ChatProvider {
     const url = `${this.baseUrl}/responses`;
     const headers: Record<string, string> = {
       'content-type': 'application/json',
+      'x-atg-source': 'step-code',
     };
     // 匿名渠道（免鉴权端点）不发 Authorization 头：空值或占位 token 会被上游判无效而 401，
     // 不带头才是匿名语义（同 openaiChat）。

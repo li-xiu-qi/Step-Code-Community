@@ -150,19 +150,21 @@ STEP_CODE_BASE_URL。
 |---|---|---|---|
 | url | string | 无 | 通用段：内容搜索与文搜图默认的 Base URL |
 | key | string | 无 | 通用段：默认搜索鉴权 key |
-| providers | string[] | 内置默认链 | 内容搜索提供商链（顺序即优先级），key 制四家：stepfun / kimi / tavily / anysearch；未配 key 的自动跳过。HTML 抓取类提供商（bing/duckduckgo 等）已移除（2026-10-13），无免 key 兜底 |
+| providers | string[] | 内置默认链 | 内容搜索提供商链（顺序即优先级）：stepfun / stepfun-api / stepfun-plan / kimi / tavily / anysearch / doubao；未配 key 的自动跳过。HTML 抓取类提供商已移除，无免 key 兜底 |
 | disabled_providers | string[] | 无 | 显式禁用的提供商（优先级高于 providers 链） |
 | image_providers | string[] | ["stepfun", "doubao", "tavily"] | 文搜图提供商链（顺序即优先级）；key 复用 [search.<name>] 段 |
 | image_disabled_providers | string[] | 无 | 显式禁用的文搜图提供商（优先级高于 image_providers 链）；[search.<name>] enabled=false 对内容链与文搜图链同时生效 |
 | [search.web] | table | 无 | 内容搜索专用段（url / key），覆盖通用段 |
 | [search.image] | table | 无 | 文搜图专用段（url / key），覆盖通用段 |
-| [search.stepfun] | table | 无 | stepfun 提供商段（url / enabled）：step plan 通道 |
-| [search.kimi] | table | 无 | Kimi 搜索提供商段（key / url / enabled）；key 走 [search.kimi] key 或 KIMI_API_KEY，与渠道表隔离不做借用 |
-| [search.tavily] | table | 无 | tavily 提供商段（key / url / enabled），key 也可走 TAVILY_API_KEY；免费档 1000 credits/月 |
-| [search.anysearch] | table | 无 | anysearch 提供商段（key / url / enabled），key 也可走 ANYSEARCH_API_KEY；额度与阶跃侧独立 |
-| [search.doubao] | table | 无 | 豆包搜索（火山引擎）提供商段（key / url / enabled），key 也可走 DOUBAO_SEARCH_API_KEY；免费额度每账号每月 500 次，默认在链尾 |
+| [search.stepfun] | table | 无 | 旧版单通道兼容段（url / enabled），沿用 [search.web] 解析；另有 stepfun-api 与 stepfun-plan 两个独立通道 |
+| [search.stepfun-api] | table | 无 | 标准 API 内容搜索通道（url / key / enabled），默认 url=https://api.stepfun.com/v1；可与 stepfun-plan 组成降级链 |
+| [search.stepfun-plan] | table | 无 | Step Plan 订阅内容搜索通道（url / key / enabled），默认 url=https://api.stepfun.com/step_plan/v1；enabled=false 只保留配置不发请求 |
+| [search.kimi] | table | 无 | Kimi 搜索提供商段（key / keys / url / enabled）；key 走 [search.kimi] key 或 KIMI_API_KEY，与渠道表隔离不做借用；开放平台 Basic 搜索设 url=https://api.moonshot.cn/v1/tools，Coding Plan 省略 url |
+| [search.tavily] | table | 无 | tavily 提供商段（key / keys / url / enabled），key 也可走 TAVILY_API_KEY；免费档 1000 credits/月 |
+| [search.anysearch] | table | 无 | anysearch 提供商段（key / keys / url / enabled），key 也可走 ANYSEARCH_API_KEY；key 主用、keys 备用，按 Key 独立冷却 |
+| [search.doubao] | table | 无 | 豆包搜索（火山引擎）提供商段（key / keys / url / enabled），key 也可走 DOUBAO_SEARCH_API_KEY；免费额度每账号每月 500 次，默认在链尾 |
 
-endpoint 解析优先级：[search.web]/[search.image] → [search] → 主会话渠道。未配置时回退主会话渠道 base_url + api_key（零配置默认策略：缺省回退主会话渠道）。内容搜索为多提供商路由（失败降级 + 连续失败冷却，冷却态在 ~/.step-code/search-health.json）；文搜图不参与路由，仅阶跃渠道。
+endpoint 解析优先级：[search.web]/[search.image] → [search] → 主会话渠道。未配置时回退主会话渠道 base_url + api_key（零配置默认策略：缺省回退主会话渠道）。内容搜索为多提供商、多凭据路由（失败降级 + 按 provider@scope 独立冷却，冷却态在 ~/.step-code/search-health-v2.json）；文搜图不参与路由，仅阶跃渠道。瞬时 429 默认短冷却 60 秒，明确额度/鉴权失败长冷却，冷却错误保留最近失败摘要。
 
 ### [tools.web] 网页结果缓存
 

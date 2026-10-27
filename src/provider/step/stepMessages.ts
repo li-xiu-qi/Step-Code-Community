@@ -75,6 +75,7 @@ export class StepMessagesProvider implements ChatProvider {
       apiKey: options.apiKey,
       baseURL: options.baseUrl,
       maxRetries: 0,
+      defaultHeaders: { 'x-atg-source': 'step-code' },
     });
     this.model = options.model;
     this.maxTokens = options.maxTokens;

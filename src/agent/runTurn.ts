@@ -27,6 +27,7 @@ import { type LoopHooks, resolveAuthorization, resolveFinalizeResult, resolvePre
 import { stored, type StoredMessage } from './message.js';
 import { capToolResult } from './toolResultLimit.js';
 import { isToolRegistered } from '../tools/index.js';
+import { classifyToolFailure, buildToolFailurePrompt } from './toolErrorClassify.js';
 import { ToolScheduler } from './toolScheduler.js';
 import { toWire } from './wire.js';
 import {
@@ -767,7 +768,7 @@ export async function* runTurn(
       prepared.push({ tu, access: { kind: 'none' }, preset: { content: USER_ABORT_TOOL_MSG, isError: true } });
       continue;
     }
-    const req = { id: tu.id, name: tu.name, input: tu.input };
+    const req = { id: tu.id, name: tu.name, input: tu.input, signal };
     // 工具白名单收窄（子 agent）：不在白名单内的工具直接拒，不执行
     if (allowedTools !== undefined && !allowedTools.has(tu.name)) {
       prepared.push({ tu, access: { kind: 'all' }, preset: { content: `工具 ${tu.name} 在当前 agent 不可用。`, isError: true } });
@@ -775,6 +776,11 @@ export async function* runTurn(
     }
     // 授权（Phase 3 权限系统挂在这里）
     const auth = await resolveAuthorization(hooks, req);
+    if (signal?.aborted) {
+      userAborted = true;
+      prepared.push({ tu, access: { kind: 'none' }, preset: { content: USER_ABORT_TOOL_MSG, isError: true } });
+      continue;
+    }
     if (auth.decision === 'deny') {
       prepared.push({ tu, access: { kind: 'all' }, preset: { content: `工具调用被拒绝：${auth.reason}`, isError: true } });
       continue;
@@ -832,14 +838,43 @@ export async function* runTurn(
           const taskCtx: ToolContext =
             p.tu.name === 'spawn_agent' && ctx.runSubagent !== undefined
               ? { ...ctx, runSubagent: (req) => ctx.runSubagent!({ ...req, id: p.tu.id }) }
-              : ctx;
+              : { ...ctx };
+          let nestedSeq = 0;
+          taskCtx.executeNestedTool = async (name, input): Promise<ToolResult> => {
+            if (allowedTools !== undefined && !allowedTools.has(name)) {
+              return { content: `工具 ${name} 在当前 agent 不可用。`, isError: true };
+            }
+            if (name === 'repl') return { content: '不支持在 REPL 内递归调用 repl。', isError: true };
+            const req = { id: `${p.tu.id}:nested:${++nestedSeq}`, name, input, signal };
+            const auth = await resolveAuthorization(hooks, req);
+            if (signal?.aborted) return { content: USER_ABORT_TOOL_MSG, isError: true };
+            if (auth.decision === 'deny') {
+              return { content: `工具调用被拒绝：${auth.reason}`, isError: true };
+            }
+            const nestedResult = await executeTool(name, input, taskCtx);
+            return resolveFinalizeResult(hooks, req, nestedResult);
+          };
           let result = await executeTool(p.tu.name, p.tu.input, taskCtx);
           result = await resolveFinalizeResult(hooks, { id: p.tu.id, name: p.tu.name, input: p.tu.input }, result);
+          // 失败类型化：isError=true 时按原因分类，在原始错误前插入针对性提示。
+          // 不替换原始内容（模型需要看到 stderr/退出码），只在前面加诊断+归因+动作。
+          if (result.isError) {
+            const advice = classifyToolFailure(result.errorCode, result.cause, result.content);
+            if (advice.type !== 'unknown') {
+              const hint = buildToolFailurePrompt(advice, p.tu.name, result.content);
+              result = { ...result, content: `${hint}\n\n--- 原始工具输出 ---\n${result.content}` };
+            }
+          }
           // 兜底长度上限：这一处赋值同时决定 tool_end 事件（→ items）与 makeToolResult（→ history），
           // 单点拦截覆盖三处副本，且界面与模型看到的是同一份内容。放在 hook 之后：hook 先见全文。
           p.result = capToolResult(result);
         } catch (e) {
-          p.result = { content: `工具 ${p.tu.name} 执行异常：${(e as Error).message}`, isError: true };
+          // tool 执行异常：按失败原因分类，生成针对性提示（诊断+归因+动作），
+          // 替代此前的通用「执行异常：{message}」。分类依据：errorCode > Error.code > stderr 模式。
+          const errMsg = (e as Error).message;
+          const advice = classifyToolFailure(undefined, e, errMsg);
+          const prompt = buildToolFailurePrompt(advice, p.tu.name, errMsg);
+          p.result = { content: prompt, isError: true, cause: e, errorCode: advice.type };
         }
       },
       // 429 重排队（第二道防线）：spawn_agent 因限流失败时不直接占槽，重排队尾让出槽位后重试

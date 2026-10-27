@@ -24,6 +24,8 @@ export interface RunDynamicWorkflowOptions {
   runSubagent: RunSubagentFn;
   /** 三原语共享的并发上限（来自 ctx.subagentMaxConcurrent）。 */
   maxConcurrent: number;
+  /** 调用方深度（父=0）：必须线程化给子 agent，不能每层都重置为 0。 */
+  depth?: number;
   signal?: AbortSignal;
   cwd: string;
   /** 测试可注入固定 runId。 */
@@ -131,20 +133,47 @@ export async function runDynamicWorkflow(opts: RunDynamicWorkflowOptions): Promi
   let agentLimit = maxAgents;
   let deadlineMs = Date.now() + (opts.wallClockMs ?? DEFAULT_WALL_CLOCK_MS);
 
-  // 三原语共享的爬坡信号量（完成一个补一个）。
+  // 三原语共享的爬坡信号量（完成一个补一个），等待者也响应取消。
   let active = 0;
-  const waiters: (() => void)[] = [];
+  type Waiter = { resolve: () => void; onAbort: () => void };
+  const waiters: Waiter[] = [];
+  const aborted = (): Error => new Error('dynamic_workflow 已中断');
   const acquire = (): Promise<void> => {
+    if (opts.signal?.aborted === true) return Promise.reject(aborted());
     if (active < maxConcurrent) {
       active += 1;
       return Promise.resolve();
     }
-    return new Promise<void>((resolve) => waiters.push(resolve));
+    return new Promise<void>((resolve, reject) => {
+      let waiter!: Waiter;
+      let settled = false;
+      const cleanup = (): void => opts.signal?.removeEventListener('abort', waiter.onAbort);
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        const index = waiters.indexOf(waiter);
+        if (index >= 0) waiters.splice(index, 1);
+        cleanup();
+        reject(aborted());
+      };
+      waiter = {
+        resolve: () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        },
+        onAbort,
+      };
+      waiters.push(waiter);
+      opts.signal?.addEventListener('abort', waiter.onAbort, { once: true });
+      if (opts.signal?.aborted === true) waiter.onAbort();
+    });
   };
   const release = (): void => {
     const next = waiters.shift();
     if (next !== undefined) {
-      next();
+      next.resolve();
     } else {
       active -= 1;
     }
@@ -165,23 +194,34 @@ export async function runDynamicWorkflow(opts: RunDynamicWorkflowOptions): Promi
     if (agentsUsed >= agentLimit) {
       throw new Error(`已达 dynamic_workflow agent 总数上限（${agentLimit}）。可减小编排规模，或调大 max_agents 入参。`);
     }
-    const n = ++agentsUsed;
-    if (n % 10 === 0) {
-      journal.recordProgress(`agent:${n} type=${subagentType}`).catch(() => {});
-    }
     await acquire();
-    const req: SpawnSubagentRequest = {
-      subagentType,
-      prompt,
-      depth: 0,
-      id: `dwf-${runId}-${n}`,
-      description,
-      signal: opts.signal,
-    };
     try {
-      return await opts.runSubagent(req);
-    } catch {
-      return { summary: '', isError: true }; // runSubagent 意外抛错同样按终态失败处理
+      // 等待槽位期间可能已取消或超过预算，获得槽位后必须再次检查，不能启动排队遗留任务。
+      if (opts.signal?.aborted === true) throw aborted();
+      if (Date.now() >= deadlineMs) {
+        throw new Error('dynamic_workflow 时间预算耗尽（wall-clock 到点，可能被 budget({minutes}) 收紧）。');
+      }
+      if (agentsUsed >= agentLimit) {
+        throw new Error(`已达 dynamic_workflow agent 总数上限（${agentLimit}）。可减小编排规模，或调大 max_agents 入参。`);
+      }
+      const n = ++agentsUsed;
+      if (n % 10 === 0) {
+        journal.recordProgress(`agent:${n} type=${subagentType}`).catch(() => {});
+      }
+      const req: SpawnSubagentRequest = {
+        subagentType,
+        prompt,
+        depth: opts.depth ?? 0,
+        id: `dwf-${runId}-${n}`,
+        description,
+        signal: opts.signal,
+      };
+      try {
+        return await opts.runSubagent(req);
+      } catch (e) {
+        if (opts.signal?.aborted) throw e;
+        return { summary: '', isError: true }; // runSubagent 意外抛错同样按终态失败处理
+      }
     } finally {
       release();
     }

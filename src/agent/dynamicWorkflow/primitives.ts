@@ -117,6 +117,7 @@ export async function injectPrimitives(sandbox: DynamicWorkflowSandbox, opts: In
       }
     }
     const deferred = ctx.newPromise();
+    sandbox.trackHostDisposable(deferred);
     spawn(prompt, agentOpts).then(
       (summary) => {
         // 沙箱已销毁（中断/超时后的 finally dispose）时不再触碰 ctx，
@@ -129,6 +130,7 @@ export async function injectPrimitives(sandbox: DynamicWorkflowSandbox, opts: In
           deferred.resolve(h);
           h.dispose();
         }
+        sandbox.releaseHostDisposable(deferred);
       },
       (err: unknown) => {
         if (sandbox.isDisposed) return;
@@ -136,6 +138,7 @@ export async function injectPrimitives(sandbox: DynamicWorkflowSandbox, opts: In
         const h = ctx.newError(err instanceof Error ? err.message : String(err));
         deferred.reject(h);
         h.dispose();
+        sandbox.releaseHostDisposable(deferred);
       },
     );
     // 注意：不要在 settled 回调里自行 executePendingJobs——

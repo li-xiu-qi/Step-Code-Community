@@ -2,23 +2,37 @@
  * team 的 git 操作封装：全部走子进程 execFile，不引第三方依赖。
  * 只覆盖 team 需要的最小集：仓内判定 / 有提交判定 / 当前分支 / worktree 增删 / diff 文件清单 / merge。
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
+import { terminateProcTree } from '../background/manager.js';
 import { TeamError } from './types.js';
 
 const run = promisify(execFile);
+export const GIT_COMMAND_TIMEOUT_MS = 120_000;
 
-/** 执行 git 命令，失败抛 TeamError（带 stderr 摘要）。 */
-async function git(repoRoot: string, args: string[]): Promise<string> {
+/** 执行 git 命令：禁止交互询问，统一超时并支持用户取消。 */
+async function git(repoRoot: string, args: string[], signal?: AbortSignal): Promise<string> {
   try {
-    const { stdout } = await run('git', ['-C', repoRoot, ...args], { maxBuffer: 8 * 1024 * 1024 });
+    const { stdout } = await run('git', ['-C', repoRoot, ...args], {
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: GIT_COMMAND_TIMEOUT_MS,
+      killSignal: 'SIGTERM',
+      signal,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
     return stdout.trim();
   } catch (e) {
-    const err = e as { stderr?: string; message?: string };
+    const err = e as { stderr?: string; message?: string; code?: string | number; killed?: boolean; signal?: string; name?: string };
+    if (err.name === 'AbortError' || err.code === 'ABORT_ERR') {
+      throw new TeamError(`git ${args[0]} 已被用户中断`, 'ABORTED');
+    }
+    if (err.killed === true || err.code === 'ETIMEDOUT') {
+      throw new TeamError(`git ${args[0]} 超时（${GIT_COMMAND_TIMEOUT_MS}ms）`, 'TIMEOUT');
+    }
     const detail = (err.stderr ?? err.message ?? '').trim().split('\n').slice(0, 3).join(' ');
     throw new TeamError(`git ${args[0]} 失败：${detail}`);
   }
@@ -53,6 +67,23 @@ export async function currentBranch(repoRoot: string): Promise<string> {
   const b = await git(repoRoot, ['branch', '--show-current']);
   if (b === '') throw new TeamError('当前处于 detached HEAD，无法确定基准分支。先切到一个分支。');
   return b;
+}
+
+/** ancestor 是否已包含在 descendant 中；用于中断后的合并事实恢复。 */
+export async function isAncestor(repoRoot: string, ancestor: string, descendant: string): Promise<boolean> {
+  try {
+    await run('git', ['-C', repoRoot, 'merge-base', '--is-ancestor', ancestor, descendant], {
+      timeout: GIT_COMMAND_TIMEOUT_MS,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+    return true;
+  } catch (error) {
+    const code = (error as { code?: string | number }).code;
+    // merge-base --is-ancestor 的 exit 1 才是明确的“不包含”；128/IO/超时不能被当成未合入。
+    if (code === 1 || code === '1') return false;
+    const detail = (error as { stderr?: string; message?: string }).stderr ?? (error as Error).message;
+    throw new TeamError(`无法判定 ${ancestor} 是否已包含于 ${descendant}：${detail}`);
+  }
 }
 
 /** 分支（或任意 ref）是否存在。 */
@@ -142,8 +173,10 @@ export async function branchTip(repoRoot: string, branch: string): Promise<strin
 }
 
 /** 合回基准分支（--no-ff 保留 merge commit）。 */
-export async function mergeNoFf(repoRoot: string, branch: string): Promise<void> {
-  await git(repoRoot, ['merge', '--no-ff', branch]);
+export async function mergeNoFf(repoRoot: string, branch: string, signal?: AbortSignal): Promise<void> {
+  // team_merge 是无交互自动化路径：禁止 git 打开合并提交编辑器，否则子进程会无限等待，
+  // 协调者只能看到一个永不结束的 team_merge。
+  await git(repoRoot, ['merge', '--no-ff', '--no-edit', branch], signal);
 }
 
 /** 合并撞冲突后中止，把仓库从 MERGING 状态救回来。 */
@@ -181,6 +214,21 @@ export interface TypecheckResult {
   ok: boolean;
   skipped: boolean;
   detail: string;
+  /** 用户主动取消，不是编译失败，不能被 force 当成环境误报跳过。 */
+  cancelled?: boolean;
+}
+
+export const TYPECHECK_TIMEOUT_MS = 120_000;
+
+/** 返回真正执行 JavaScript 的 Node 运行时；SEA 的 process.execPath 是应用自身，不能拿来跑 tsc。 */
+export function typecheckNodeCommand(): string {
+  const explicit = process.env.STEP_CODE_NODE?.trim();
+  if (explicit !== undefined && explicit !== '') return explicit;
+  const npmNode = process.env.npm_node_execpath?.trim();
+  if (npmNode !== undefined && npmNode !== '') return npmNode;
+  const conventional = process.env.NODE?.trim();
+  if (conventional !== undefined && conventional !== '') return conventional;
+  return 'node';
 }
 
 /**
@@ -192,21 +240,124 @@ export interface TypecheckResult {
  *
  * @param dir 待检查目录（通常是 team worktree）
  */
-export async function typecheck(dir: string): Promise<TypecheckResult> {
+export async function typecheck(dir: string, timeoutMs = TYPECHECK_TIMEOUT_MS, signal?: AbortSignal): Promise<TypecheckResult> {
   if (!existsSync(join(dir, 'tsconfig.json'))) {
     return { ok: true, skipped: true, detail: '无 tsconfig.json，跳过 typecheck' };
   }
-  // 优先用本地 node_modules/typescript（junction 共享主仓依赖），避免依赖全局 npx
+  // 优先用本地 node_modules/typescript（junction 共享主仓依赖），避免依赖全局 npx。
+  // 执行器必须是 Node，而不是 process.execPath：后者在 SEA 中会再次启动 Step Code。
   const tscBin = join(dir, 'node_modules', 'typescript', 'bin', 'tsc');
   if (!existsSync(tscBin)) {
     return { ok: true, skipped: true, detail: '未找到 typescript，跳过 typecheck' };
   }
   try {
-    await run(process.execPath, [tscBin, '--noEmit'], { cwd: dir, maxBuffer: 8 * 1024 * 1024 });
+    await run(typecheckNodeCommand(), [tscBin, '--noEmit'], { cwd: dir, maxBuffer: 8 * 1024 * 1024, timeout: timeoutMs, killSignal: 'SIGTERM', signal });
     return { ok: true, skipped: false, detail: 'typecheck 通过' };
   } catch (e) {
-    const err = e as { stdout?: string; stderr?: string };
+    const err = e as { stdout?: string; stderr?: string; killed?: boolean; signal?: string; code?: string; name?: string };
+    if (err.name === 'AbortError' || err.code === 'ABORT_ERR') {
+      return { ok: false, skipped: false, cancelled: true, detail: 'typecheck 已被用户中断' };
+    }
+    if (err.killed === true || err.signal === 'SIGTERM' || err.code === 'ETIMEDOUT') {
+      return { ok: false, skipped: false, detail: `typecheck 超时（${timeoutMs}ms）` };
+    }
+    if (err.code === 'ENOENT') {
+      return {
+        ok: false,
+        skipped: false,
+        detail: `找不到 Node.js 运行时（${typecheckNodeCommand()}）。请安装 Node.js，或用 STEP_CODE_NODE 指定可执行文件后重试。`,
+      };
+    }
     const out = ((err.stdout ?? '') + (err.stderr ?? '')).trim().split('\n').slice(-15).join('\n');
     return { ok: false, skipped: false, detail: out || 'typecheck 失败（无输出）' };
   }
+}
+
+/**
+ * 执行任务级 verify。shell 用于兼容包管理器命令；取消/超时走进程树终止，
+ * 避免 Windows 只杀 cmd 包装层而留下 node/python 子进程。输出仅保留有界尾部。
+ */
+export async function runVerify(
+  dir: string,
+  command: string,
+  timeoutMs = TYPECHECK_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<TypecheckResult> {
+  const cmd = command.trim();
+  if (cmd === '') return { ok: true, skipped: true, detail: '未配置 verify' };
+  if (signal?.aborted === true) return { ok: false, skipped: false, cancelled: true, detail: 'verify 已被用户中断' };
+
+  return new Promise<TypecheckResult>((resolve) => {
+    const child = spawn(cmd, {
+      cwd: dir,
+      shell: true,
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let forceTimer: NodeJS.Timeout | undefined;
+    let killRequested = false;
+    const append = (current: string, chunk: Buffer): string => (current + chunk.toString('utf8')).slice(-64 * 1024);
+    const detail = (): string => (stdout + stderr).trim().split('\n').slice(-15).join('\n');
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      if (forceTimer !== undefined) clearTimeout(forceTimer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const finish = (result: TypecheckResult): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+    const killTree = (): void => {
+      if (killRequested) return;
+      killRequested = true;
+      terminateProcTree(child, 'SIGTERM');
+      forceTimer = setTimeout(() => terminateProcTree(child, 'SIGKILL'), 250);
+      forceTimer.unref?.();
+    };
+    const onAbort = (): void => {
+      if (settled) return;
+      aborted = true;
+      killTree();
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      killTree();
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout?.on('data', (chunk: Buffer) => { stdout = append(stdout, chunk); });
+    child.stderr?.on('data', (chunk: Buffer) => { stderr = append(stderr, chunk); });
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted === true) onAbort();
+    child.on('error', (error) => {
+      if (aborted || signal?.aborted === true) {
+        finish({ ok: false, skipped: false, cancelled: true, detail: 'verify 已被用户中断' });
+      } else if (timedOut) {
+        finish({ ok: false, skipped: false, detail: `verify 超时（${timeoutMs}ms）` });
+      } else {
+        finish({ ok: false, skipped: false, detail: `verify 启动失败：${error.message}` });
+      }
+    });
+    child.on('close', (code) => {
+      if (aborted || signal?.aborted === true) {
+        finish({ ok: false, skipped: false, cancelled: true, detail: 'verify 已被用户中断' });
+      } else if (timedOut) {
+        finish({ ok: false, skipped: false, detail: `verify 超时（${timeoutMs}ms）` });
+      } else if (code === 0) {
+        finish({ ok: true, skipped: false, detail: 'verify 通过' });
+      } else {
+        finish({ ok: false, skipped: false, detail: detail() || `verify 失败（exit ${code ?? 'unknown'}）` });
+      }
+    });
+  });
 }

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { notifyDedupKey } from '../wirelog.js';
 import { notificationIdFor } from './notify.js';
@@ -172,15 +172,19 @@ const KILL_GRACE_MS = 2000;
  * 进程），固定延时会在输出还没排空时就切掉。空闲闸让「仍在出输出」的命令排空完，
  * 硬上限防「输出一直不停」把窗口拖无限长。
  *
- * 空闲闸取 500ms 而不是更短的值，理由是实测的到达间隔分布。孙进程继承管道写端后，
+ * 空闲闸取 1000ms 而不是更短的值，理由是实测的到达间隔分布加上全负载下的调度抖动。孙进程继承管道写端后，
  * 每次 echo 都要等 Node 端读走管道才返回，于是输出节奏被管道吞吐压慢：同一组 6 行输出，
  * 直接跑子 shell 约 85ms 全部产出，经管道降到约 185ms 一行（首两行仍挤在 2ms 内）。
  * 间隔中位数 ~185ms，若阈值取 250ms 只留 26% 余量，一次调度抖动就越界被判为已排空，
  * 表现为「孙进程还在写，任务却已结算并把尾部输出丢掉」。500ms 对 185ms 有 2.7 倍余量，
- * 代价只是真正空闲的命令多等 250ms——而这类命令的输出早已停止，多等的代价可忽略。
+ * 但 2026-10-28 全量测试里仍出现一次间隔被拖过 500ms，导致 6 个 tick 只收 1 个。
+ * 1000ms 把余量提到 5.4 倍，覆盖 CI 与全量测试的调度抖动；代价只是真正空闲的命令多等 500ms，
+ * 而这类命令的输出早已停止，多等的代价可忽略。
  */
-const DRAIN_IDLE_MS = 500;
-const DRAIN_MAX_MS = 2_000;
+const DRAIN_IDLE_MS = 1_000;
+// 高负载下子进程与定时器都可能被调度延后；2s 实测会截掉本来不到 1s 的逻辑输出。
+// 5s 仍是有界硬上限，同时给 CI/全量测试的调度抖动留出余量。
+const DRAIN_MAX_MS = 5_000;
 
 /** 排空阈值对外暴露，供 bash.ts 前台路径复用：两条路径必须用同一组值，否则同一命令在转后台前后截断行为不一致。 */
 export { DRAIN_IDLE_MS, DRAIN_MAX_MS };
@@ -410,15 +414,27 @@ export class BackgroundManager {
 
   /** 读取磁盘上某任务 output.log 的尾部（resume 对账时回填内存非权威尾部）。 */
   private readOutputTail(outputPath: string): { output: string; outputBytes: number } {
+    let fd: number | undefined;
     try {
-      const buf = readFileSync(outputPath);
-      const text = buf.toString('utf8');
+      // 只读末尾固定窗口，避免 resume 时把每个大日志完整读进内存并阻塞事件循环。
+      fd = openSync(outputPath, 'r');
+      const size = fstatSync(fd).size;
+      // 多读 4 字节用于补齐被窗口切开的 UTF-8 字符，仍有明确上限。
+      const length = Math.min(size, MAX_OUTPUT_BYTES + 4);
+      const buf = Buffer.alloc(length);
+      if (length > 0) readSync(fd, buf, 0, length, size - length);
+      let text = buf.toString('utf8');
+      if (length < size) text = text.replace(/^\uFFFD+/, '');
       return {
         output: text.length > MAX_OUTPUT_BYTES ? text.slice(text.length - MAX_OUTPUT_BYTES) : text,
-        outputBytes: buf.length,
+        outputBytes: size,
       };
     } catch {
       return { output: '', outputBytes: 0 };
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* best-effort */ }
+      }
     }
   }
 
@@ -428,14 +444,20 @@ export class BackgroundManager {
     return n;
   }
 
+  /** 启动前快速容量检查；登记入口仍会复查，覆盖检查后的并发竞争。 */
+  hasCapacity(): boolean {
+    return this.activeCount() < this.maxRunning;
+  }
+
   /**
    * 起一个后台 async 任务（如后台子 agent）。立即返回 task id，完成/失败自动置终态。
+   * run 可传 Promise 或任务工厂；工厂在并发名额预留成功后才调用，避免拒绝注册时先启动孤立任务。
    * opts.onStop 为终止钩子：async 任务无进程可杀，stop/超时经它传达终止（如中断子 agent）。
    * 不传则 task_stop 只能标记状态、无法真正中止执行中的任务。
    */
   startTask(
     label: string,
-    run: Promise<{ output: string; ok: boolean }>,
+    run: Promise<{ output: string; ok: boolean }> | (() => Promise<{ output: string; ok: boolean }>),
     onDone?: (t: BackgroundTask) => void,
     meta?: { kind: 'subagent' | 'workflow'; agentType?: string },
     opts?: { onStop?: () => void },
@@ -452,7 +474,7 @@ export class BackgroundManager {
    */
   startForegroundTask(
     label: string,
-    run: Promise<{ output: string; ok: boolean }>,
+    run: Promise<{ output: string; ok: boolean }> | (() => Promise<{ output: string; ok: boolean }>),
     meta: { kind: 'subagent' | 'workflow'; agentType?: string },
     opts?: { onStop?: () => void },
   ): string {
@@ -462,7 +484,7 @@ export class BackgroundManager {
   /** startTask 与 startForegroundTask 的共用登记逻辑：foreground 区分前台/后台形态。 */
   private registerAsyncTask(
     label: string,
-    run: Promise<{ output: string; ok: boolean }>,
+    run: Promise<{ output: string; ok: boolean }> | (() => Promise<{ output: string; ok: boolean }>),
     foreground: boolean,
     onDone?: (t: BackgroundTask) => void,
     meta?: { kind: 'subagent' | 'workflow'; agentType?: string },
@@ -494,9 +516,17 @@ export class BackgroundManager {
       onStop: opts?.onStop,
     };
     this.tasks.set(id, task);
+    let promise: Promise<{ output: string; ok: boolean }>;
+    try {
+      // 工厂在名额登记后才调用：maxRunning 拒绝时不会先创建孤立子 agent。
+      promise = typeof run === 'function' ? run() : run;
+    } catch (e) {
+      this.tasks.delete(id);
+      throw e;
+    }
     this.initPersistence(task);
     if (!foreground) this.armTimeout(task);
-    void run
+    void promise
       .then((r) => {
         // 已被超时/停止置终态时，迟到的 promise 结果不再覆盖
         if (task.status !== 'running') return;
@@ -885,7 +915,7 @@ export class BackgroundManager {
   /** 终止运行中任务（超时路径）：附注原因，先温和后强杀，置终态并触发 onSettle。 */
   private terminate(task: Internal, note: string): void {
     if (task.status !== 'running') return;
-    task.output += `${task.output === '' ? '' : '\n'}[${note}]`;
+    if (note !== '') task.output += `${task.output === '' ? '' : '\n'}[${note}]`;
     // 句柄先捞进局部变量：下面的 settle() 会把 task.proc 清空（终态释放重引用），
     // 而 SIGKILL 兜底在宽限期之后才执行，那时读 task.proc 只会拿到 undefined，
     // 温和终止没成功的进程就此变成孤儿。
@@ -919,18 +949,19 @@ export class BackgroundManager {
     if (task.streamed !== true && task.output !== '') this.persistOutputChunk(task, task.output);
     this.persistMeta(task);
     // 终态即释放重引用：条目本身要留着（task_list / task_output 还读它，元数据几百字节），
-    // 但这三个字段各自连着一整片对象图，留下来就是纯泄漏：
+    // 但这些字段各自连着一整片对象图，留下来就是纯泄漏：
     // - onStop 捕获子 agent 的 AbortController，控制器持有 signal 上注册的全部 abort 监听器，
     //   而子 agent 跑一趟会注册一批（每次 provider fetch、每个工具调用），那些闭包各自捕获
     //   请求缓冲与消息数组 → 一条 tasks → onStop → controller → signal → listeners → 子 agent
     //   整份上下文的链在任务结束后依然完整；
     // - proc 是已退出进程的 ChildProcess 句柄，连着 stdout/stderr 的内部缓冲；
     // - getPartialOutput 捕获前台命令调用方的收集缓冲。
-    // stop() 在 status !== 'running' 时直接返回，终态后这三个字段再无读取方。
+    // stop() 在 status !== 'running' 时直接返回，终态后这些字段再无读取方。
     // 2026-08-16 的 4GB OOM 就是这条链：29 个后台子 agent，会话文件才 240KB。
     task.onStop = undefined;
     task.proc = undefined;
     task.getPartialOutput = undefined;
+    task.getPartialSnapshot = undefined;
     // 唤醒等待者（waitFor）：无论是否抑制通知，等待方都应收到结果
     const waiter = this.waiters.get(task.id);
     if (waiter !== undefined) {
@@ -1000,6 +1031,8 @@ export class BackgroundManager {
         continue; // 无 meta 或损坏：跳过
       }
       if (meta === undefined || typeof meta.status !== 'string') continue;
+      // 存活进程无需读取日志：恢复先做便宜的存活判定，后续接管/终态路径再更新输出。
+      if (meta.status === 'running' && this.isAlive({ ...meta, id, status: 'running' } as Internal)) continue;
       const outputPath = meta.outputPath ?? join(base, id, 'output.log');
       const tail = existsSync(outputPath)
         ? this.readOutputTail(outputPath)
@@ -1110,7 +1143,8 @@ export class BackgroundManager {
   }
 
   get(id: string): BackgroundTask | undefined {
-    return this.tasks.get(id);
+    const task = this.tasks.get(id);
+    return task === undefined ? undefined : this.toPublic(task);
   }
 
   list(): BackgroundTask[] {
@@ -1128,21 +1162,18 @@ export class BackgroundManager {
       detached: _d,
       foregroundRelease: _f,
       getPartialOutput: _g,
+      getPartialSnapshot: _gs,
       onStop: _o,
       ...rest
     } = t;
     return rest;
   }
 
-  /** 终止任务。返回是否成功终止。 */
+  /** 终止任务。返回是否成功终止；与超时路径共用 SIGTERM → 宽限 → SIGKILL。 */
   stop(id: string): boolean {
     const t = this.tasks.get(id);
     if (t === undefined || t.status !== 'running') return false;
-    this.kill(t.proc, 'SIGTERM');
-    t.onStop?.();
-    t.status = 'killed';
-    t.endedAt = new Date().toISOString();
-    this.settle(t);
+    this.terminate(t, '');
     return true;
   }
 
@@ -1154,7 +1185,7 @@ export class BackgroundManager {
    * 新会话的转录 note、误报终端通知、把旧任务结果 silent 注入新回合（污染模型上下文）。
    * 这正是 cron 跨 session 串台的 P0 同源泄露（cwd 维度存储 + sessionless 的回调触发）。
    * 先置空 onSettle/onSettleEvent，后续 stop() 触发的 settle 全部短路，零回灌。
-   * 每个任务也补清 onStop/proc/getPartialOutput 三字段，防 4GB OOM（终态后这些字段无读取方）。
+   * 每个任务也补清 onStop/proc/getPartialOutput/getPartialSnapshot，防 4GB OOM（终态后这些字段无读取方）。
    */
   shutdown(): void {
     this.options.onSettle = undefined;

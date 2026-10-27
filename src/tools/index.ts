@@ -5,11 +5,13 @@ import { bashTool } from './bash.js';
 import { monitorTool } from './monitor.js';
 import { cronCreateTool, cronDeleteTool, cronListTool } from './cron.js';
 import { dynamicWorkflowTool } from './dynamicWorkflow.js';
+import { replTool } from './repl.js';
 import { editFileTool } from './edit.js';
 import { exitPlanModeTool } from './exitPlanMode.js';
 import { globTool } from './glob.js';
 import { createGoalTool, getGoalTool, setGoalBudgetTool, updateGoalTool } from './goal.js';
 import {
+  teamCancelTool,
   teamInboxTool,
   teamInitTool,
   teamMergeTool,
@@ -79,6 +81,7 @@ const ALL_TOOLS: ToolDef<any>[] = [
   teamInitTool,
   teamPlanTool,
   teamSpawnTool,
+  teamCancelTool,
   teamSendTool,
   teamInboxTool,
   teamStatusTool,
@@ -89,6 +92,7 @@ const ALL_TOOLS: ToolDef<any>[] = [
   cronDeleteTool,
   toolSearchTool,
   dynamicWorkflowTool,
+  replTool,
 ];
 
 const TOOL_MAP = new Map<string, ToolDef<any>>(ALL_TOOLS.map((t) => [t.name, t]));
@@ -108,6 +112,14 @@ export function setDisabledTools(names: readonly string[]): void {
 /** 动态注册一个工具（如 MCP 工具命中后加载）。同名覆盖。 */
 export function registerDynamicTool(tool: ToolDef<any>): void {
   DYNAMIC_TOOLS.set(tool.name, tool);
+}
+
+/**
+ * 注销一个动态注册的工具（ACP 会话级 MCP 关闭用）。
+ * 只删动态表，绝不动静态工具；名字不存在时静默返回。
+ */
+export function unregisterDynamicTool(name: string): void {
+  DYNAMIC_TOOLS.delete(name);
 }
 
 /** 清空动态注册的工具（会话切换时）。 */
@@ -269,6 +281,7 @@ export async function executeTool(
       'UNKNOWN_TOOL',
     );
   }
+  if (DISABLED_TOOLS.has(name)) return fail(`工具 ${name} 已禁用（disabled_tools），无法调用。`);
   const parsed = tool.schema.safeParse(rawInput);
   if (!parsed.success) {
     return fail(`工具 ${name} 入参校验失败：${parsed.error.message}`);

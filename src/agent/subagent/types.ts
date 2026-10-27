@@ -75,6 +75,8 @@ export interface SpawnSubagentRequest {
    * （runner 层包装 authorizeToolCall 硬拦；bash 不拦，靠 cwd 落点 + prompt 约束）。
    */
   writeAllowRoot?: string;
+  /** team worker 的任务身份（内部字段）：注入 ToolContext，约束邮箱发件人不能冒充他人。 */
+  teamMissionId?: string;
   /**
    * 覆盖子 agent 的模型（缺省用 agent 模板定义的 model 或主控模型）。
    * 仅当次派生生效，不写回模板文件。适用于主控按任务难度灵活选择子 agent 模型。

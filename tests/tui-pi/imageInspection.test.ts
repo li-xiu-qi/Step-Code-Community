@@ -114,16 +114,16 @@ describe('previewViewportPx', () => {
 });
 
 describe('fitImageCells', () => {
-  it('宽图：宽度顶格、高度按比例，超高时整体收缩', () => {
-    const c = fitImageCells(200, 100, 60, 20); // ratio 0.5
-    expect(c.cols).toBe(Math.min(60, Math.round(2 * 20 * 0.5))); // 20
-    expect(c.rows).toBe(20);
+  it('宽图：优先用满可用宽度，点击预览不再被压成窄条', () => {
+    expect(fitImageCells(834, 492, 91, 32)).toEqual({ cols: 91, rows: 27 });
   });
 
-  it('高图：宽度顶格、高度按比例（不触上限）', () => {
-    const c = fitImageCells(100, 200, 60, 20); // ratio 2 → 60 格宽、15 行
-    expect(c.cols).toBe(60);
-    expect(c.rows).toBe(15);
+  it('高图：高度触顶后按比例收缩宽度', () => {
+    expect(fitImageCells(1000, 2000, 60, 20)).toEqual({ cols: 20, rows: 20 });
+  });
+
+  it('小图：适配不为占满视口而放大', () => {
+    expect(fitImageCells(100, 200, 60, 20)).toEqual({ cols: 12, rows: 12 });
   });
 
   it('极端比例被钳：不返回 0 或负数', () => {
@@ -135,10 +135,9 @@ describe('fitImageCells', () => {
     expect(tall.rows).toBeLessThanOrEqual(20);
   });
 
-  it('格宽高比经系数 2 换算后与像素宽高比一致（不变形）', () => {
-    const c = fitImageCells(300, 150, 40, 30); // ratio 0.5 → 触 30 行上限
-    expect(c.rows).toBe(30);
-    expect(c.cols).toBe(Math.min(40, Math.round(2 * 30 * 0.5))); // 30
-    expect((c.cols / c.rows) / 2).toBeCloseTo(150 / 300, 1); // 0.5
+  it('格宽高比经字符格像素尺寸换算后与原图一致', () => {
+    const c = fitImageCells(3000, 1500, 40, 30);
+    expect(c).toEqual({ cols: 40, rows: 10 });
+    expect((c.cols * 9) / (c.rows * 18)).toBeCloseTo(3000 / 1500, 5);
   });
 });

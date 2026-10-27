@@ -120,13 +120,31 @@ These types are provided by the built-in registry with no extra configuration. E
 
 `step-code --acp` starts an ACP (Agent Client Protocol) JSON-RPC stdio server, allowing IDEs or external tools to drive step-code via stdin/stdout.
 
-Supported methods:
+Supported methods (client → server):
 
-- `initialize` — version negotiation
-- `session/new` — create an agent session
-- `session/prompt` — send a text task, run one agent turn
-- `session/cancel` — cancel the current turn
-- `session/update` — streaming notifications (server → client)
+- `initialize` — version negotiation, returning agentInfo and agentCapabilities
+- `authenticate` — placeholder implementation (step-code does no ACP-layer auth and resolves directly)
+- `session/new` — create an agent session; accepts `mcpServers` (stdio/http/sse)
+- `session/prompt` — send a task, run one agent turn, stream `session/update` back
+- `session/cancel` — cancel the current turn (notification)
+- `session/close` — close the in-memory active session and disconnect session-level MCP
+- `session/list` — list resumable persisted sessions in the current working directory
+- `session/resume` — restore a persisted session without replaying history
+- `session/load` — restore a persisted session and replay history text into `session/update`
+- `session/delete` — permanently delete a persisted session
+- `session/fork` — fork a resumable new session from a source session
+- `session/set_config_option` — switch the model for the current session
+
+Server → client notifications/requests:
+
+- `session/update` (notification) — `agent_message_chunk` / `agent_thought_chunk` / `tool_call` / `tool_call_update` / `usage_update`, projected one-way from agent events
+- `session/request_permission` (request) — before write/execute tools run, ask the editor for one-time authorization; only one-time options are sent, and a client error or disconnect always degrades to rejection
+
+Known boundaries (the corresponding capability is not declared):
+
+- `fs/read_text_file` / `fs/write_text_file` are not implemented. File changes are returned to the editor through `tool_call` content for rendering; the protocol itself has no dedicated diff field.
+- `terminal/*` and `elicitation/*` are not implemented. Shell and ask-user still go through step-code's local tool paths.
+- MCP: `mcpServers` on `session/new` supports stdio/http/sse, connected with a session-specific prefix and disconnected on `session/close` or process exit. Hot-mounting a new server after session creation is not supported, and unstable transports such as `type:'acp'` are dropped with a stderr warning. ACP mode does not merge plugin-contributed MCP and only reads `~/.step-code/mcp.json`.
 
 ## Orchestration (spawn_agent and dynamic_workflow)
 

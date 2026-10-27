@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type Anthropic from '@anthropic-ai/sdk';
 import { sep, resolve, join } from 'node:path';
 import { homedir } from 'node:os';
@@ -139,6 +140,8 @@ export interface SubagentRunnerDeps {
   maxDepth: number;
   /** 每个子 agent 内部步数的全局默认（来自 config.subagent.maxSteps）；agent 定义可覆盖。 */
   maxStepsDefault: number;
+  /** 并行子 agent 与编排原语的并发上限；嵌套 runner 也必须显式继承。 */
+  subagentMaxConcurrent?: number;
   /** 压缩阈值：子 agent 也需要循环内压缩兜底（否则放宽步数后会撑爆上下文）。 */
   compaction: CompactionThresholds;
   /** 压缩摘要专用模型覆盖（来自 config.compaction.model）；省略 = 用 provider 默认模型。 */
@@ -303,6 +306,7 @@ export function createSubagentRunner(deps: SubagentRunnerDeps): {
 
     const resumeId = req.resume !== undefined && req.resume !== '' ? req.resume : undefined;
     const forkId = req.fork !== undefined && req.fork !== '' ? req.fork : undefined;
+    const lockToken = randomUUID();
     let subSession: SessionData;
     let sessionId: string;
     let messages: StoredMessage[];
@@ -344,7 +348,7 @@ export function createSubagentRunner(deps: SubagentRunnerDeps): {
       messages.push(stored({ role: 'user', content: forkBoundary }, { kind: 'user' }));
       subSession.status = 'running';
       // 新会话需要获取活跃锁（不碰源会话的锁）
-      if (!deps.subagentStore.acquireLock(deps.cwd, sessionId)) {
+      if (!deps.subagentStore.acquireLock(deps.cwd, sessionId, lockToken)) {
         return { summary: '子会话创建失败（活跃锁建立失败）。', isError: true };
       }
       // Fork 创建新会话，占派生配额
@@ -364,7 +368,7 @@ export function createSubagentRunner(deps: SubagentRunnerDeps): {
           isError: true,
         };
       }
-      if (!deps.subagentStore.acquireLock(deps.cwd, resumeId)) {
+      if (!deps.subagentStore.acquireLock(deps.cwd, resumeId, lockToken)) {
         // 已锁 = 正在跑：明确拒绝而非静默覆写（两个 writer 交替覆写同一快照会静默丢历史）
         return { summary: `子会话「${resumeId}」正在运行（持有活跃锁），无法恢复。等它结束后再试。`, isError: true, sessionId: resumeId };
       }
@@ -439,7 +443,7 @@ export function createSubagentRunner(deps: SubagentRunnerDeps): {
         owner: 'agent',
       });
       sessionId = subSession.id;
-      if (!deps.subagentStore.acquireLock(deps.cwd, sessionId)) {
+      if (!deps.subagentStore.acquireLock(deps.cwd, sessionId, lockToken)) {
         // 全新 UUID 下实际不可达；防御性返回，不带 sessionId（会话未开始）
         return { summary: '子会话活跃锁建立失败，本次派生已取消。', isError: true };
       }
@@ -521,7 +525,7 @@ export function createSubagentRunner(deps: SubagentRunnerDeps): {
       // 工具集 = 角色白名单（或全部）∩ 已注册。仅当子 agent 还可再下探（depth+1 未达 maxDepth）时保留 spawn_agent，
       // 否则剔除（达深度上限后子 agent 不能再派生，防 fork-bomb）。
       // team 协调类工具一律从子 agent 剔除（它们只能由主 agent 这个协调者调用；send/inbox/status 保留给 worker 通信）。
-      const TEAM_COORDINATOR_TOOLS = new Set(['team_init', 'team_plan', 'team_spawn', 'team_merge', 'team_teardown']);
+      const TEAM_COORDINATOR_TOOLS = new Set(['team_init', 'team_plan', 'team_spawn', 'team_cancel', 'team_merge', 'team_teardown']);
       const canSpawnDeeper = req.depth + 1 < deps.maxDepth;
       const registered = new Set(allToolNames());
       const allowed = (agentDef.tools ?? allToolNames()).filter(
@@ -554,12 +558,15 @@ export function createSubagentRunner(deps: SubagentRunnerDeps): {
         : undefined;
       const ctx: ToolContext = {
         cwd,
+        sessionId,
         apiKey: deps.apiKey,
         baseUrl: deps.baseUrl,
         // 搜索配置继承主会话（子 agent 自己的 model 别名只换模型 provider，不改变搜索配置归属）
         searchConfig: deps.config?.search,
         signal: effectiveSignal,
         depth: req.depth + 1,
+        teamMissionId: req.teamMissionId,
+        subagentMaxConcurrent: deps.subagentMaxConcurrent ?? deps.config?.subagent.maxConcurrent,
         runSubagent: selfRunner,
         // 子 agent 使用过滤后的 skill 注册表
         skills: filteredSkills,
@@ -738,7 +745,7 @@ export function createSubagentRunner(deps: SubagentRunnerDeps): {
       throw e;
     } finally {
       if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
-      deps.subagentStore.releaseLock(deps.cwd, sessionId);
+      deps.subagentStore.releaseLock(deps.cwd, sessionId, lockToken);
     }
   };
 

@@ -159,6 +159,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'export-debug-zip', describe: 'cmd.export-debug-zip' },
   { name: 'usage', describe: 'cmd.usage' },
   { name: 'context', describe: 'cmd.context' },
+  { name: 'heapdump', describe: 'cmd.heapdump' },
   { name: 'resume', aliases: ['sessions'], describe: 'cmd.resume' },
   { name: 'run', describe: 'cmd.run' },
   { name: 'rename', describe: 'cmd.rename' },
@@ -218,7 +219,7 @@ export interface ParsedSlash {
 }
 
 /** busy 时可即时执行的只读/纯 UI 命令：不碰对话历史、会话本体、模型与权限等在途 turn 依赖的状态。 */
-const INSTANT_WHEN_BUSY: ReadonlySet<string> = new Set(['help', 'goal', 'team', 'handoff', 'loop', 'lang', 'mcp', 'plugin', 'tasks', 'usage']);
+const INSTANT_WHEN_BUSY: ReadonlySet<string> = new Set(['help', 'goal', 'team', 'handoff', 'loop', 'lang', 'mcp', 'plugin', 'tasks', 'usage', 'context', 'heapdump']);
 
 /**
  * 双态命令：无参是只读查询（即时），带参是状态变更（排队）。
@@ -235,6 +236,7 @@ const QUERY_WHEN_NO_ARGS: ReadonlySet<string> = new Set(['model', 'provider', 'p
  */
 export function busyRoute(name: string, args: string): 'instant' | 'queue' {
   if (name === '') return 'instant';
+  if (name === 'skill' && (args === 'usage' || args === 'usage global')) return 'instant';
   if (INSTANT_WHEN_BUSY.has(name)) return 'instant';
   if (QUERY_WHEN_NO_ARGS.has(name)) return args === '' ? 'instant' : 'queue';
   return 'queue';

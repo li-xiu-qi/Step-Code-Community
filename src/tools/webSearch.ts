@@ -80,7 +80,8 @@ export const webSearchTool: ToolDef<z.infer<typeof schema>> = {
       .join('\n\n');
 
     // 来源标注：降级链路的可信度不同，模型引用时应该知道是哪家给的
-    const via = `\n\n---\n[via ${outcome.provider}${outcome.attempts.length > 0 ? `（降级 ${outcome.attempts.length} 家后命中）` : ''}]`;
+    const failedProviderCount = new Set(outcome.attempts.map((a) => a.provider)).size;
+    const via = `\n\n---\n[via ${outcome.provider}${failedProviderCount > 0 ? `（降级 ${failedProviderCount} 家后命中）` : ''}]`;
     const cachedCount = results.filter((r) => (r.content ?? '').trim().length > 0).length;
     const cacheNote =
       cachedCount > 0 ? `\n[Cached ${cachedCount} URLs with full content for web_extract (memory cache, TTL 30 min)]` : '';

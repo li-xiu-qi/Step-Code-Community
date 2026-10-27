@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   toAnthropicTools,
   registerDynamicTool,
+  unregisterDynamicTool,
   clearDynamicTools,
 } from '../../src/tools/index.js';
 import type { ToolDef } from '../../src/tools/types.js';
@@ -60,6 +61,16 @@ describe('toAnthropicTools 顺序稳定性（prompt cache 前缀保护）', () =
     const after = toAnthropicTools().map((t) => t.name);
     expect(after.filter((n) => n === anyStatic)).toHaveLength(1);
     expect(after).toEqual(names); // 顺序与内容均不变
+  });
+
+  it('unregisterDynamicTool 只删动态工具，静态工具不受影响', () => {
+    const before = toAnthropicTools().map((t) => t.name);
+    registerDynamicTool(fakeTool('dyn_remove_me'));
+    expect(toAnthropicTools().map((t) => t.name)).toContain('dyn_remove_me');
+    unregisterDynamicTool('dyn_remove_me');
+    const after = toAnthropicTools().map((t) => t.name);
+    expect(after).not.toContain('dyn_remove_me');
+    expect(after).toEqual(before);
   });
 
   it('白名单过滤保持工具在全量中的相对顺序（非白名单入参顺序）', () => {

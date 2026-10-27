@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import Anthropic from '@anthropic-ai/sdk';
 import { spawnAgentTool } from '../../src/tools/spawnAgent.js';
+import { BackgroundManager } from '../../src/agent/background/manager.js';
 import type { ToolContext } from '../../src/tools/types.js';
 
 /**
@@ -29,12 +30,14 @@ function makeCtx(opts: {
     background: {
       startTask: (
         _label: string,
-        _run: Promise<{ output: string; ok: boolean }>,
+        _run: Promise<{ output: string; ok: boolean }> | (() => Promise<{ output: string; ok: boolean }>),
         _onDone?: unknown,
         _meta?: unknown,
         taskOpts?: { onStop?: () => void },
       ) => {
         opts.onStopCapture?.(taskOpts?.onStop);
+        const promise = typeof _run === 'function' ? _run() : _run;
+        void promise;
         return 'task-1';
       },
     },
@@ -102,6 +105,23 @@ describe('spawn_agent 后台派生的生命周期', () => {
     expect(runSubagent).not.toHaveBeenCalled();
   });
 
+  it('真实并发名额满时不会先启动孤立子 agent', async () => {
+    const manager = new BackgroundManager(1);
+    manager.startTask('占位', new Promise<{ output: string; ok: boolean }>(() => {}));
+    const runSubagent = vi.fn(async () => ({ summary: '不应启动', isError: false }));
+    const ctx = {
+      cwd: process.cwd(),
+      depth: 0,
+      runSubagent,
+      background: manager,
+    } as unknown as ToolContext;
+    const result = await spawnAgentTool.execute({ prompt: 'x', run_in_background: true }, ctx);
+    expect(result.isError).toBe(true);
+    expect(runSubagent).not.toHaveBeenCalled();
+    expect(manager.activeCount()).toBe(1);
+    manager.stop(manager.list()[0]!.id);
+  });
+
   it('后台 settle output 带上失败原因（cause 摘要），不再只有「执行出错」', async () => {
     // 回归契约：子 agent 出错时 settle 通知 / task_output 必须可见真实 provider 报错。
     // 此前只回 summary（「子 agent 执行出错，未产出结果。」），无从判断是 429、溢出还是超时。
@@ -121,9 +141,9 @@ describe('spawn_agent 后台派生的生命周期', () => {
     // 覆写 startTask 以捕获 run，resolve 后断言 output
     (ctx.background as unknown as { startTask: unknown }).startTask = (
       _label: string,
-      r: Promise<{ output: string; ok: boolean }>,
+      r: Promise<{ output: string; ok: boolean }> | (() => Promise<{ output: string; ok: boolean }>),
     ) => {
-      capturedRun = r;
+      capturedRun = typeof r === 'function' ? r() : r;
       return 'task-err';
     };
     await spawnAgentTool.execute({ prompt: 'x', run_in_background: true }, ctx);
@@ -145,9 +165,9 @@ describe('spawn_agent 后台派生的生命周期', () => {
     const ctx = makeCtx({ runSubagent: runSubagent as never, onStopCapture: () => {} });
     (ctx.background as unknown as { startTask: unknown }).startTask = (
       _label: string,
-      r: Promise<{ output: string; ok: boolean }>,
+      r: Promise<{ output: string; ok: boolean }> | (() => Promise<{ output: string; ok: boolean }>),
     ) => {
-      capturedRun = r;
+      capturedRun = typeof r === 'function' ? r() : r;
       return 'task-ok';
     };
     await spawnAgentTool.execute({ prompt: 'x', run_in_background: true }, ctx);

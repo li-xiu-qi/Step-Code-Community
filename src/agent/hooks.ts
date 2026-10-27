@@ -5,6 +5,8 @@ export interface ToolCallRequest {
   id: string;
   name: string;
   input: unknown;
+  /** 可选取消信号：PreToolUse 长时间 hook 需要与当前回合共享取消。 */
+  signal?: AbortSignal;
 }
 
 /** 授权结果：放行，或拒绝并附原因（原因会作为 tool_result 回灌给模型）。 */

@@ -70,7 +70,24 @@ Filtering happens after the merge, so project-level, user-level, extra-directory
 
 ### Builtin skills
 
-`update-config` ships with the package (lowest precedence, so it can be shadowed by a same-named skill and can also be excluded through `disabled_skills`). It embeds the real key table for config.toml along with the change protocol of "edit a copy, validate, back up, overwrite, route through `/reload`", so when the model needs to inspect or modify the configuration it gets first-hand knowledge instead of guessing key names. The matching command-line validation entry point is `step doctor config <path>`.
+`update-config` ships with the package (lowest precedence, so it can be shadowed by a same-named skill and can also be excluded through `disabled_skills`). It embeds the real key table for config.toml along with the change protocol of "edit a copy, validate, back up, overwrite, route through `/reload`", so when the model needs to inspect or modify the configuration it gets first-hand knowledge instead of guessing key names. The matching command-line validation entry point is `step-code doctor config <path>`.
+
+### Activation statistics and incremental caching
+
+Use `/skill usage` for the current working directory's activation report, or `/skill usage global` for all session buckets. The same report is available offline:
+
+```bash
+step-code skill usage              # current directory, table
+step-code skill usage global       # all session buckets, table
+step-code skill usage json         # current directory, JSON
+step-code skill usage global json  # all session buckets, JSON
+```
+
+The report includes total activations, the last 30 and 90 days, first and latest activation times, main-session and subagent counts, `tool` / `injection` / `command` trigger types, and current listing visibility. Tables and JSON come from the same aggregate model. The offline command does not create a provider or call model APIs.
+
+Main-session `.wire.jsonl` and subagent `.full.jsonl` logs are the source of truth. Each working-directory bucket keeps a rebuildable `_skill-activation-cache.json` byte cursor: history is backfilled once, then only appended bytes are read. Forked copies are deduplicated by original call or message ID. Unchanged files are checked by metadata without rereading their contents.
+
+“Activation” covers only explicit envelopes from the `skill` tool, `/skill`, and custom commands. Direct `read_file`, direct script execution, reading references, plugin sessionStart auto-loading, and other CLIs are excluded. No activation record does not imply no value and is not sufficient grounds for merging, stopping distribution, or archiving a skill.
 
 ## Plugins
 

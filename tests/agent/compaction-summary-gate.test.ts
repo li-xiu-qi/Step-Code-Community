@@ -126,7 +126,7 @@ describe('fullCompact 摘要质量闸门', () => {
     expect(summaryOf(out).message.content).toContain('重试后的干净摘要');
   });
 
-  it('三次尝试全部不合格 → 原样返回（同引用 = 未压缩，历史完整）', async () => {
+  it('三次尝试全部不合格 → 兜底截断压缩（2026-10-20 变更：不再放弃）', async () => {
     const { provider, streamCalls } = makeFakeProvider([
       { textChunks: [], finalContent: [textBlock(GARBAGE_SUMMARY)] },
       { textChunks: [], finalContent: [textBlock('还是太短')] },
@@ -135,7 +135,14 @@ describe('fullCompact 摘要质量闸门', () => {
     const msgs = historyWithFacts();
     const out = await fullCompact(provider, msgs, 2);
     expect(streamCalls()).toBe(3);
-    expect(out).toBe(msgs); // 同引用：调用方据此判断「未压缩」
+    // 2026-10-20 变更：不再原样返回，启用兜底截断压缩。
+    // 生成 compaction_summary（兜底版），recent 消息保留。
+    expect(out).not.toBe(msgs);
+    const summary = out.find((sm) => sm.origin.kind === 'compaction_summary');
+    expect(summary).toBeDefined();
+    // recent 消息（最近 2 条）应保留在输出末尾
+    expect(out[out.length - 1]).toBe(msgs[msgs.length - 1]);
+    expect(out[out.length - 2]).toBe(msgs[msgs.length - 2]);
   });
 
   it('尝试耗尽时不抛错（loop.ts 调用点无 try/catch，抛错会掀翻整个回合）', async () => {

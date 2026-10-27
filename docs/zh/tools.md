@@ -394,7 +394,7 @@ HTTP 错误按状态码分流，其中 **451 是内容安全审核拦截**（检
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| `targetSessionId` | string，必填 | 目标会话 id（来自 `step sessions list` 或界面内 `/sessions`） |
+| `targetSessionId` | string，必填 | 目标会话 id（来自 `step-code sessions list` 或界面内 `/sessions`） |
 | `message` | string，必填 | 要投递的指令或消息正文 |
 
 队列是全局的、不按当前工作目录分桶，因此 A 目录的会话可以给 B 目录的会话发消息。

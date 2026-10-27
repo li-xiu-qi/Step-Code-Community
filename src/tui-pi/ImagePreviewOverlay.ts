@@ -38,7 +38,7 @@ export interface PreviewImageMeta {
 /** 卡片固定 chrome：上边框 + 下边框 + 工具栏 + 原图行 + 图片上下各一空行。 */
 const CARD_CHROME_ROWS = 6;
 const CARD_CHROME_COLS = 4;
-const MIN_CARD_COLS = 40;
+const MIN_CARD_COLS = 45; // 紧凑工具栏实际显示宽度 41 列 + 两侧边框与内边距 4 列
 /** 小于这个尺寸终端不弹预览（卡片放不下）：调用方应拦住。 */
 export const PREVIEW_MIN_WIDTH = 50;
 export const PREVIEW_MIN_HEIGHT = 16;
@@ -71,6 +71,9 @@ export class ImagePreviewOverlay implements Component {
   private readonly meta: PreviewImageMeta;
   private readonly close: () => void;
   private readonly requestRender: () => void;
+  private readonly viewportRows: () => number;
+  /** 最近一次渲染的卡片边界（组件坐标，半开区间），用于区分卡片内外点击。 */
+  private cardBounds = { rowStart: -1, rowEnd: -1, colStart: -1, colEnd: -1 };
   /** 「原图」按钮：用系统默认程序打开原文件（PiChat 侧实现，含小图导出兜底）。 */
   private readonly openOriginal?: () => void;
 
@@ -85,12 +88,14 @@ export class ImagePreviewOverlay implements Component {
     meta: PreviewImageMeta;
     close: () => void;
     requestRender: () => void;
+    viewportRows?: () => number;
     openOriginal?: () => void;
   }) {
     this.image = opts.image;
     this.meta = opts.meta;
     this.close = opts.close;
     this.requestRender = opts.requestRender;
+    this.viewportRows = opts.viewportRows ?? (() => 24);
     this.openOriginal = opts.openOriginal;
     this.center = { x: opts.image.width / 2, y: opts.image.height / 2 };
   }
@@ -153,7 +158,9 @@ export class ImagePreviewOverlay implements Component {
     if (ev.kind === 'release') {
       // 单击（press 与 release 同行列同按钮）= 点卡片外关闭
       if (this.dragFrom !== null && this.dragFrom.col === ev.col && this.dragFrom.row === ev.row) {
-        if (ev.row !== this.toolbarRow) this.close();
+        const b = this.cardBounds;
+        const outside = ev.row < b.rowStart || ev.row >= b.rowEnd || ev.col < b.colStart || ev.col >= b.colEnd;
+        if (outside) this.close();
       }
       this.dragFrom = null;
     }
@@ -182,9 +189,9 @@ export class ImagePreviewOverlay implements Component {
   }
 
   /** 图片区格数：zoom=0 按图适配，zoom>0 用卡片内可用格数（裁剪填充）。 */
-  private computeImageCells(cardCols: number, cardRows: number, totalRows: number): { cols: number; rows: number } {
-    const availCols = Math.max(1, Math.min(cardCols - CARD_CHROME_COLS, totalRows === 0 ? 0 : Number.MAX_SAFE_INTEGER));
-    const availRows = Math.max(1, cardRows - CARD_CHROME_ROWS);
+  private computeImageCells(maxCardCols: number, maxCardRows: number): { cols: number; rows: number } {
+    const availCols = Math.max(1, maxCardCols - CARD_CHROME_COLS);
+    const availRows = Math.max(1, maxCardRows - CARD_CHROME_ROWS);
     if (this.zoom === 0) {
       // fit：与 ImageBlock 内部同公式（fitImageCells），保证输出行数与预留一致
       return fitImageCells(this.image.width, this.image.height, availCols, availRows);
@@ -193,14 +200,14 @@ export class ImagePreviewOverlay implements Component {
   }
 
   render(width: number): string[] {
-    return this.renderAt(width, PREVIEW_MIN_HEIGHT);
+    return this.renderAt(width, Math.max(1, Math.floor(this.viewportRows())));
   }
 
   /** 按给定总行数渲染（overlay 拿到的就是视口行数；测试可直接给行数）。 */
   renderAt(width: number, totalRows: number): string[] {
-    const cardCols = Math.max(MIN_CARD_COLS, Math.min(width, Math.max(MIN_CARD_COLS, Math.floor(width * 0.95))));
-    const cardRows = Math.max(6, Math.min(totalRows, Math.max(6, Math.floor(totalRows * 0.95))));
-    const { cols, rows } = this.computeImageCells(cardCols, cardRows, totalRows);
+    const maxCardCols = Math.max(MIN_CARD_COLS, Math.min(width, Math.max(MIN_CARD_COLS, Math.floor(width * 0.95))));
+    const maxCardRows = Math.max(6, Math.min(totalRows, Math.max(6, Math.floor(totalRows * 0.95))));
+    const { cols, rows } = this.computeImageCells(maxCardCols, maxCardRows);
     this.imageCols = cols;
     this.imageRows = rows;
 
@@ -208,21 +215,27 @@ export class ImagePreviewOverlay implements Component {
     // 两个分支都传 maxHeightCells=rows：ImageBlock 的内部 fit 与 computeImageCells
     // 同公式，保证输出行数与卡片预留一致（卡片几何依赖图片实际行数）。
     const imageLines = this.zoom === 0
-      ? new ImageBlock(this.image, cols, rows).render(cols)
+      ? new ImageBlock(this.image, cols, rows).render(cols + 2)
       : new ImageBlock(
           cropAndScale(this.image, inspectionRegion(this.image, previewViewportPx(cols, rows), this.zoom, this.center), cols * 9, rows * 18),
           cols,
           rows,
-        ).render(cols);
+        ).render(cols + 2);
 
+    // 适配档让卡片随图片内容收宽；放大档需要完整视口平移，保留最大卡片。
+    const cardCols = this.zoom === 0
+      ? Math.max(MIN_CARD_COLS, Math.min(maxCardCols, cols + CARD_CHROME_COLS))
+      : maxCardCols;
+    const imageLeftPad = Math.max(0, Math.floor((cardCols - CARD_CHROME_COLS - cols) / 2));
     const title = `${this.meta.mediaType.replace(/^image\//u, '').toUpperCase()} · ${this.meta.width}×${this.meta.height} · ${formatBytes(this.meta.bytes)}${this.zoom === 0 ? '' : ` · ${this.zoom * 100}%`}${this.meta.name !== undefined && this.meta.name !== '' ? ` · ${this.meta.name}` : ''}`;
     const topBorder = borderTitleRow(title, cardCols);
     const toolbar = this.buildToolbar(cardCols);
+    const blankRow = `│ ${' '.repeat(Math.max(0, cardCols - CARD_CHROME_COLS))} │`;
 
     // 组装卡片行
-    const card: string[] = [topBorder, ''];
-    for (const l of imageLines) card.push(this.frameImageLine(l, cardCols));
-    card.push('');
+    const card: string[] = [topBorder, blankRow];
+    for (const l of imageLines) card.push(this.frameImageLine(l, cardCols, cols, imageLeftPad));
+    card.push(blankRow);
     card.push(toolbar.text);
     card.push(this.originalRow(cardCols));
     card.push('╰' + '─'.repeat(Math.max(0, cardCols - 2)) + '╯');
@@ -231,6 +244,12 @@ export class ImagePreviewOverlay implements Component {
 
     const topPad = Math.max(0, Math.floor((totalRows - card.length) / 2));
     const leftPad = Math.max(0, Math.floor((width - cardCols) / 2));
+    this.cardBounds = {
+      rowStart: topPad,
+      rowEnd: topPad + card.length,
+      colStart: leftPad,
+      colEnd: leftPad + cardCols,
+    };
     const pad = ' '.repeat(leftPad);
     const out: string[] = [];
     for (let i = 0; i < topPad; i++) out.push('');
@@ -241,12 +260,10 @@ export class ImagePreviewOverlay implements Component {
     return out;
   }
 
-  /** 图片行进卡片边框：序列行不可截断（截了 WT 画黑块），按原宽放。 */
-  private frameImageLine(line: string, cardCols: number): string {
-    const w = visibleWidth(line);
-    if (w + CARD_CHROME_COLS <= cardCols) return `│ ${line} │`;
-    // 超宽（不可能：图片区格数按卡片算的）——兜底截断防宽度守卫
-    return `│ ${truncateToWidth(line, cardCols - CARD_CHROME_COLS)} │`;
+  /** 图片行进边框并居中：控制序列不参与宽度估算，留白直接按已知格数计算。 */
+  private frameImageLine(line: string, cardCols: number, imageCols: number, leftPad: number): string {
+    const rightPad = Math.max(0, cardCols - CARD_CHROME_COLS - imageCols - leftPad);
+    return `│ ${' '.repeat(leftPad)}${line}${' '.repeat(rightPad)} │`;
   }
 
   /** 工具栏：画的与点的同一份数据。 */
@@ -266,14 +283,20 @@ export class ImagePreviewOverlay implements Component {
       mk('Esc', '关闭预览', () => this.close()),
     ];
     const buttons: ToolbarButton[] = [];
+    const gap = cardCols >= 60 ? ' ' : ''; // 窄卡片保留紧凑模式，宽卡片避免按钮挤成一团
     let col = 0;
     let text = '';
     for (const d of defs) {
       const cell = `[${d.label}]`;
-      buttons.push({ ...d, startCol: col, endCol: col + cell.length });
+      const cellWidth = visibleWidth(cell); // 中文按钮按终端显示宽度计，不用 JS 字符数
+      if (text !== '') {
+        text += gap;
+        col += gap.length;
+      }
+      buttons.push({ ...d, startCol: col, endCol: col + cellWidth });
       const active = d.label === '100%' ? this.zoom === 1 : d.label === '适配' ? this.zoom === 0 : false;
       text += active ? c.bold(cell) : cell;
-      col += cell.length;
+      col += cellWidth;
     }
     // 居中
     const pad = Math.max(0, Math.floor((cardCols - CARD_CHROME_COLS - col) / 2));

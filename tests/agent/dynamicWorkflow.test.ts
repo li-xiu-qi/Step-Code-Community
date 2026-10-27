@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DynamicWorkflowError, runDynamicWorkflow } from '../../src/agent/dynamicWorkflow/runner.js';
 import { Journal } from '../../src/agent/dynamicWorkflow/journal.js';
 import { ScriptStore } from '../../src/agent/dynamicWorkflow/scriptStore.js';
-import type { BackgroundManager } from '../../src/agent/background/manager.js';
+import { BackgroundManager } from '../../src/agent/background/manager.js';
 import type { RunSubagentFn } from '../../src/agent/subagent/types.js';
 import type { WorkflowStepEvent } from '../../src/agent/events.js';
 import { dynamicWorkflowTool } from '../../src/tools/dynamicWorkflow.js';
@@ -107,6 +107,51 @@ describe('护栏', () => {
     });
     expect(maxInFlight).toBeLessThanOrEqual(2);
     expect(JSON.parse(r.report)).toHaveLength(5);
+  });
+
+  it('depth 会线程化给 workflow 子 agent，不重置为 0', { timeout: T }, async () => {
+    let seenDepth: number | undefined;
+    const runner: RunSubagentFn = async (req) => {
+      seenDepth = req.depth;
+      return { summary: 'ok', isError: false };
+    };
+    await runDynamicWorkflow({
+      script: `await agent('A'); return 'done';`,
+      runSubagent: runner,
+      ...base,
+      depth: 1,
+      cwd,
+    });
+    expect(seenDepth).toBe(1);
+  });
+
+  it('取消会移除排队任务，释放首任务后不再启动后续 agent', { timeout: T }, async () => {
+    const controller = new AbortController();
+    const started: string[] = [];
+    let releaseFirst!: () => void;
+    let firstStarted!: () => void;
+    const firstReady = new Promise<void>((resolve) => { firstStarted = resolve; });
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const runner: RunSubagentFn = async (req) => {
+      started.push(req.prompt);
+      if (started.length === 1) {
+        firstStarted();
+        await firstGate;
+      }
+      return { summary: 'ok', isError: false };
+    };
+    const pending = runDynamicWorkflow({
+      script: `return await parallel([() => agent('A'), () => agent('B'), () => agent('C')]);`,
+      runSubagent: runner,
+      maxConcurrent: 1,
+      signal: controller.signal,
+      cwd,
+    });
+    await firstReady;
+    controller.abort();
+    releaseFirst();
+    await pending.catch(() => undefined);
+    expect(started).toEqual(['A']);
   });
 
   it('agent 总数上限：超限向沙箱抛错，脚本不 catch 则 run 失败', { timeout: T }, async () => {
@@ -773,8 +818,8 @@ describe('dynamic_workflow 工具', () => {
 
   it('run_in_background：startTask 被调、立即返回 task_id、label 用 description', { timeout: T }, async () => {
     let captured: Promise<{ output: string; ok: boolean }> | undefined;
-    const startTask = vi.fn((_label: string, run: Promise<{ output: string; ok: boolean }>) => {
-      captured = run;
+    const startTask = vi.fn((_label: string, run: Promise<{ output: string; ok: boolean }> | (() => Promise<{ output: string; ok: boolean }>)) => {
+      captured = typeof run === 'function' ? run() : run;
       return 'task-j1';
     });
     const background = { startTask } as unknown as BackgroundManager;
@@ -790,6 +835,30 @@ describe('dynamic_workflow 工具', () => {
     const settled = await captured!;
     expect(settled.ok).toBe(true);
     expect(settled.output).toContain('dynamic_workflow 完成');
+  });
+
+  it('后台 task_stop 会把独立取消信号传给 workflow 子 agent', { timeout: T }, async () => {
+    const manager = new BackgroundManager(1);
+    let childSignal: AbortSignal | undefined;
+    const runner: RunSubagentFn = async (req) => {
+      childSignal = req.signal;
+      return new Promise((_resolve, reject) => {
+        req.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    };
+    const result = await dynamicWorkflowTool.execute(
+      { script: `await agent('A'); return 'done';`, run_in_background: true },
+      { cwd, runSubagent: runner, background: manager },
+    );
+    expect(result.isError).toBe(false);
+    for (let i = 0; i < 200 && childSignal === undefined; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(childSignal).toBeDefined();
+    const id = manager.list()[0]!.id;
+    manager.stop(id);
+    expect(childSignal?.aborted).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
   });
 
   it('run_in_background 但 ctx 无 background：fail 且不启动沙箱', { timeout: T }, async () => {

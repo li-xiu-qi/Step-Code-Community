@@ -166,7 +166,7 @@ capabilities = ["thinking", "image_in"] # 可选，见下方 capabilities 能力
 
 | 场景 | 原因 |
 |------|------|
-| `step --model <x>` 命令行覆盖 | flag 表达的是「本次运行临时用它」，让一次性覆盖产生持久后果违反 flag 语义 |
+| `step-code --model <x>` 命令行覆盖 | flag 表达的是「本次运行临时用它」，让一次性覆盖产生持久后果违反 flag 语义 |
 | `/resume` 恢复了用别的模型的旧会话 | 恢复是回到那个会话的现场，不是表达对未来新会话的偏好；翻一眼旧会话不该悄悄改掉全局默认 |
 
 多个 step 进程同时切模型时，最后写入者胜出。该竞态只影响「下次启动用哪个」，不损坏配置内容。
@@ -232,7 +232,7 @@ capabilities = ["thinking", "image_in"] # 可选，见下方 capabilities 能力
 - **`/provider add`**：唤起新增向导，两条路径——
   - **手动录入**：逐步填写渠道 id、协议类型、base_url、API key（或环境变量引用）、首个模型别名（模型 id / 显示名 / 窗口）、capabilities 多选。
   - **目录导入**：从 models.dev 模型目录拉取供应商清单（地址默认 `https://models.dev/api.json`，可用 `--url` 覆盖为镜像或本地文件），选中供应商后按目录元数据自动预填端点、全部模型别名、窗口与能力，只需补 API key。deprecated / alpha 状态的模型不进导入列表。
-- 写入方式为在 config.toml **末尾追加** `[providers]` / `[models]` 段：不重序列化文件、已有内容与注释原样保留；写前自动时间戳备份，写完自动跑 `step doctor config` 校验，失败回滚。新增成功后配置自动刷新，并直接拉起模型选择器（预选到新渠道 tab）设默认模型——Esc 只是「不设默认」，已落盘的渠道与模型不撤销。
+- 写入方式为在 config.toml **末尾追加** `[providers]` / `[models]` 段：不重序列化文件、已有内容与注释原样保留；写前自动时间戳备份，写完自动跑 `step-code doctor config` 校验，失败回滚。新增成功后配置自动刷新，并直接拉起模型选择器（预选到新渠道 tab）设默认模型——Esc 只是「不设默认」，已落盘的渠道与模型不撤销。
 - 目录拉取走全局代理约定：环境变量 `HTTPS_PROXY` > 顶层 `proxy` 键 > 直连。目录不可达时向导会提示检查网络、代理设置或 `--url` 镜像。
 
 **删除渠道**（面板内 D，内联 [y/N] 确认）：文本级摘除——从 config.toml 删掉 `[providers.<id>]` 整节与所有 `provider = "<id>"` 的 `[models.<别名>]` 整节；顶层 `model` 指针若指向被删别名一并清除（下次启动回落默认解析）。与新增同款安全链：写前时间戳备份 → 一次落盘 → doctor 校验 → 失败回滚。内置预设不可删（不在 config.toml 中）。删除当前生效渠道时本会话内存中的 provider 实例继续可用，重启或切换后失效；删除后 `/reload` 让配置全面生效。
@@ -463,7 +463,7 @@ key = "sp-xxxxxxxx"
 
 #### 多提供商路由（内容搜索）
 
-`web_search` 不是单端点：它按一条提供商链依次尝试，失败自动降级，连续失败自动冷却（冷却状态存 `~/.step-code/search-health.json`）。**Step plan 过期不再意味着搜索整体失效**——链里备有独立的 key 制服务。可选提供商为五家 key 制服务（HTML 抓取类提供商已移除，逆向维护成本高且风控不稳定）：`stepfun`（阶跃官方 step plan 通道，复用上述三层 endpoint 解析）、`kimi`（Kimi plan 通道，接口形态对齐 Kimi Code 的 WebSearch；key 配 `[search.kimi]` 或 `KIMI_API_KEY`，与渠道表隔离）、`tavily`（免费档 1000 credits/月）、`anysearch`（聚合搜索，额度与阶跃侧独立）、`doubao`（火山引擎豆包搜索，免费额度每账号每月 500 次、默认 1 QPS，结果带权威分级标签，固定放链尾保护额度）。
+`web_search` 不是单端点：它按提供商与凭据顺序依次尝试，失败自动降级，并按 `provider@scope` 独立冷却（冷却状态存 `~/.step-code/search-health-v2.json`）。**Step plan 过期不再意味着搜索整体失效**——链里备有独立的 key 制服务。可选提供商为五家 key 制服务（HTML 抓取类提供商已移除，逆向维护成本高且风控不稳定）：`stepfun`（阶跃官方 step plan 通道，复用上述三层 endpoint 解析）、`kimi`（支持 Kimi Plan 与开放平台 Basic 搜索；key 配 `[search.kimi]` 或 `KIMI_API_KEY`，与渠道表隔离）、`tavily`（免费档 1000 credits/月）、`anysearch`（聚合搜索，额度与阶跃侧独立）、`doubao`（火山引擎豆包搜索，免费额度每账号每月 500 次、默认 1 QPS，结果带权威分级标签，固定放链尾保护额度）。
 
 缺省链：`stepfun → kimi → tavily → anysearch → doubao`（未配 key 的提供商自动跳过，不算失败）。
 
@@ -478,21 +478,36 @@ disabled_providers = ["stepfun"]
 [search.kimi]
 # key 显式配置（与渠道表隔离，不自动借用）；或设环境变量 KIMI_API_KEY
 key = "sk-kimi-xxxxxxxx"
+# 开放平台 Basic 搜索使用以下地址；Coding Plan 搜索省略 url 即可
+url = "https://api.moonshot.cn/v1/tools"
 
 [search.tavily]
 key = "tvly-xxxxxxxx"        # 或环境变量 TAVILY_API_KEY
 
 [search.anysearch]
-key = "as_xxxxxxxx"          # 或 ANYSEARCH_API_KEY
+key = "as_primary"           # 主 Key；或 ANYSEARCH_API_KEY
+keys = ["as_backup_1", "as_backup_2"]  # 可选备用 Key，主 Key 失败后按顺序尝试
 
 [search.doubao]
 key = "xxxxxxxx"             # 或 DOUBAO_SEARCH_API_KEY；免费 500 次/月
 
 [search.stepfun]
 enabled = false              # 等价于加进 disabled_providers
+
+# 阶跃标准 API 与 Step Plan 可作为两个独立通道
+[search.stepfun-api]
+url = "https://api.stepfun.com/v1"
+
+[search.stepfun-plan]
+enabled = false              # 只保留配置，当前不发请求；恢复订阅后删除本行
+url = "https://api.stepfun.com/step_plan/v1"
 ```
 
-降级行为：每家独立 12s 超时；配额/订阅类失败（401/403/429、plan 过期）冷却 6 小时，HTTP/解析类 1 小时，网络类 5 分钟；全部失败时返回聚合错误（逐家列原因）。搜索结果带 `[via 提供商名]` 标注，降级后命中会注明降级了几家。文搜图（`web_image_search`）走独立三级回退：stepfun → 豆包（SearchType=image，与内容搜索共用 500 次/月额度）→ tavily（include_images，与内容搜索共用 1000 credits/月），后两级自动复用对应 [search.<name>] 的 key。链可用 `image_providers = ["doubao", "stepfun"]`（顺序即优先级）覆盖，用 `image_disabled_providers = ["tavily"]` 摘除；`[search.<name>] enabled = false` 对内容链与文搜图链同时生效。
+阶跃双通道：`stepfun-api` 与 `stepfun-plan` 各自拥有独立端点、凭据 scope 和健康记录。把 `stepfun-plan` 放在 `stepfun-api` 前即可按「订阅额度优先、标准 API 兜底」降级；只有第一个成功通道会返回结果，输出会标明实际通道。旧 `stepfun` 仍按 `[search.web]` 的单通道解析，不要求迁移。文搜图不使用 `stepfun-api`，仍走下文所述的独立回退链。
+
+多 Key 行为：`kimi` / `tavily` / `anysearch` / `doubao` 都支持 `key + keys`，`key` 排在首位，`keys` 按顺序作为备用并自动去重；未配置这两类字段时才读对应环境变量。每把 Key 都有独立健康 scope，一把 Key 的额度或鉴权失败不会冷却同平台的其他 Key。阶跃使用专用端点解析，不走这套多 Key 配置。
+
+降级行为：每次调用独立 12s 超时；瞬时 `429` 默认冷却 60 秒并支持 `Retry-After`，明确额度耗尽、鉴权或订阅失败、运行期配置错误冷却 6 小时，5xx 与网络失败冷却 5 分钟，其他 HTTP/解析失败累计两次后冷却 1 小时。冷却错误保留最近失败摘要，Plan 与标准 API 不共享健康状态；全部失败时返回聚合错误。搜索结果带 `[via 提供商名]` 标注，降级后命中会注明降级了几家。文搜图（`web_image_search`）走独立三级回退：stepfun → 豆包（SearchType=image，与内容搜索共用 500 次/月额度）→ tavily（include_images，与内容搜索共用 1000 credits/月），后两级自动复用对应 [search.<name>] 的 key。链可用 `image_providers = ["doubao", "stepfun"]`（顺序即优先级）覆盖，用 `image_disabled_providers = ["tavily"]` 摘除；`[search.<name>] enabled = false` 对内容链与文搜图链同时生效。
 
 ### `[tools.web]` 网页结果缓存
 
@@ -602,13 +617,13 @@ timeout = 30                                 # 秒，可选，默认 30，硬顶
 | `input-history/` | 输入历史，按工作目录隔离 |
 | `debug-<会话 id>-<时间戳>.zip` | `/export-debug-zip` 导出的调试包（脱敏后的会话、配置、日志与环境元数据） |
 
-## 校验：`step doctor config`
+## 校验：`step-code doctor config`
 
 配置写坏时的诊断出口，无头运行、不进 TUI、不改任何文件：
 
 ```bash
-step doctor config              # 校验 ~/.step-code/config.toml
-step doctor config ./my.toml    # 校验指定路径
+step-code doctor config              # 校验 ~/.step-code/config.toml
+step-code doctor config ./my.toml    # 校验指定路径
 ```
 
 `path` 缺省为 `~/.step-code/config.toml`。它跑在 `loadConfig` **之前**，所以配置坏到起不了进程时校验器本身仍然能用。退出码只有两个：**0** 表示解析与校验通过（有警告也是 0），**1** 表示失败。
@@ -630,20 +645,20 @@ step doctor config ./my.toml    # 校验指定路径
 | `[providers.<id>]` 的 `type` 缺失或非法 | 该渠道会被整条忽略 |
 | `[[hooks]]` 某条的 `event` 缺失或非法 | 该条 hook 会被忽略 |
 
-**拼错的顶层键只有 doctor 能发现**：`loadConfig` 对不认识的顶层键一律静默忽略，把 `permission_mode` 敲成 `permision_mode` 不会报错、也不会生效，配置看着写了却毫无作用。这类问题跑一次 `step doctor config` 即可暴露。
+**拼错的顶层键只有 doctor 能发现**：`loadConfig` 对不认识的顶层键一律静默忽略，把 `permission_mode` 敲成 `permision_mode` 不会报错、也不会生效，配置看着写了却毫无作用。这类问题跑一次 `step-code doctor config` 即可暴露。
 
 ## 启动自检
 
-`step` 启动时会自动校验 `~/.step-code/config.toml`，**不需要你主动跑 `step doctor config`**。正常配置下零输出；有问题时按严重级分流：
+`step` 启动时会自动校验 `~/.step-code/config.toml`，**不需要你主动跑 `step-code doctor config`**。正常配置下零输出；有问题时按严重级分流：
 
 | 级别 | 覆盖 | 行为 |
 |------|------|------|
-| **致命** | TOML 语法错误、顶层不是表 | 报错 + `exit 1`，并给出修复指引（`step doctor config` 校验 / `STEP_CODE_IGNORE_BAD_CONFIG=1` 忽略坏配置以默认配置启动） |
+| **致命** | TOML 语法错误、顶层不是表 | 报错 + `exit 1`，并给出修复指引（`step-code doctor config` 校验 / `STEP_CODE_IGNORE_BAD_CONFIG=1` 忽略坏配置以默认配置启动） |
 | **警告** | 未知顶层键、渠道 `type` 非法、别名引用不可用渠道、`hooks` 非法条目 | 提示，不阻塞启动 |
 
 **为什么必须有逃生舱**：配置文件在 home 目录，而用户常用 step-code 自己修改它（内置 `update-config` skill 就是干这个的）。若语法错误一律 `exit`，就出现「起不来 → 无法用 step-code 修 step-code 的配置」的死锁。`STEP_CODE_IGNORE_BAD_CONFIG=1` 时整份配置不生效，但会在界面上持续告知（不能悄悄用默认配置跑）。
 
-**别名引用检查**覆盖三种成因（`step doctor config` 与启动自检共用同一份规则）：
+**别名引用检查**覆盖三种成因（`step-code doctor config` 与启动自检共用同一份规则）：
 
 | 成因 | 示例 | 后果 |
 |------|------|------|

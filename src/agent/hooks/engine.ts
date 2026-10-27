@@ -9,8 +9,8 @@ export const POST_TOOL_OUTPUT_MAX = 2000;
 
 /** 一次 hook 命令的执行结果（进程层，不含语义判定）。 */
 interface HookExecResult {
-  /** exit = 正常退出（带码）；timeout = 超时被杀；error = spawn 失败/崩溃。 */
-  kind: 'exit' | 'timeout' | 'error';
+  /** exit = 正常退出（带码）；timeout = 超时被杀；aborted = 用户取消；error = spawn 失败/崩溃。 */
+  kind: 'exit' | 'timeout' | 'aborted' | 'error';
   code: number | null;
   stdout: string;
   stderr: string;
@@ -61,7 +61,7 @@ function execHook(
   command: string,
   stdinText: string,
   timeoutS: number,
-  opts?: { cwd?: string; env?: Record<string, string> },
+  opts?: { cwd?: string; env?: Record<string, string>; signal?: AbortSignal },
 ): Promise<HookExecResult> {
   return new Promise((resolve) => {
     const child = spawn(command, {
@@ -74,12 +74,29 @@ function execHook(
     let stdout = '';
     let stderr = '';
     let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      killTree(child);
+      cleanup();
+      resolve({ kind: 'aborted', code: null, stdout, stderr });
+    };
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      opts?.signal?.removeEventListener('abort', onAbort);
+    };
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       killTree(child);
+      cleanup();
       resolve({ kind: 'timeout', code: null, stdout, stderr });
     }, timeoutS * 1000);
+    if (opts?.signal?.aborted === true) {
+      onAbort();
+      return;
+    }
+    opts?.signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout?.on('data', (d) => {
       stdout += String(d);
     });
@@ -89,13 +106,13 @@ function execHook(
     child.on('error', (e) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       resolve({ kind: 'error', code: null, stdout, stderr: stderr !== '' ? stderr : e.message });
     });
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       resolve({ kind: 'exit', code, stdout, stderr });
     });
     // 命令立即退出时写 stdin 可能 EPIPE，吞掉防未捕获异常
@@ -152,6 +169,7 @@ export class HookEngine {
     event: HookEventName,
     fields: Record<string, unknown> = {},
     subject?: string,
+    signal?: AbortSignal,
   ): Promise<HookEventResult> {
     const list = this.matching(event, subject);
     if (list.length === 0) return { blocked: false, stdout: '' };
@@ -169,7 +187,9 @@ export class HookEngine {
         const r = await execHook(hook.command, JSON.stringify(payload), hook.timeout, {
           cwd: hook.cwd,
           env: hook.env,
+          signal,
         });
+        if (r.kind === 'aborted') return;
         if (r.kind === 'timeout') {
           // 超时 fail-open：杀进程树后按放行处理
           this.onNotice(t('hook.notice.timeout', { event, timeout: hook.timeout, command: hook.command }));
@@ -231,8 +251,10 @@ export function composeLoopHooks(
       stopContinuationUsed = false;
     },
     authorizeToolCall: async (req: ToolCallRequest): Promise<Authorization> => {
-      const r = await engine.run('PreToolUse', { tool_name: req.name, tool_input: req.input }, req.name);
+      const r = await engine.run('PreToolUse', { tool_name: req.name, tool_input: req.input }, req.name, req.signal);
       if (r.blocked) return { decision: 'deny', reason: r.reason ?? t('hook.blocked.noReason') };
+      // hook 被 Esc 中止后不再进入人工审批；runTurn 会用同一 signal 生成中断结果。
+      if (req.signal?.aborted) return { decision: 'allow' };
       if (base.authorizeToolCall === undefined) return { decision: 'allow' };
       return base.authorizeToolCall(req);
     },

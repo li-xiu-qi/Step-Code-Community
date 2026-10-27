@@ -27,6 +27,10 @@ export interface AcpRuntime {
   skillSection: string;
   /** tool_search 的 deferred 注册表与加载回调（MCP 工具经此发现）。 */
   toolSearch: ToolSearchRegistry;
+  /** 进程启动时装配的 MCP 工具名（含尚未加载的 deferred，供会话级过滤）。 */
+  startupToolNames: string[];
+  /** 进程级 MCP 管理器：ACP 会话级 mcpServers 动态接入与关闭复用同一套连接逻辑。 */
+  manager: McpManager;
   /** 进程退出前调用：等后台连接收尾并断开全部 MCP server，避免 stdio 子进程泄漏。 */
   close: () => Promise<void>;
 }
@@ -88,6 +92,8 @@ export async function composeAcpRuntime(config: StepCodeConfig, cwd: string): Pr
     })
     .catch(() => {});
 
+  const startupTools = manager.allTools();
+
   // 嵌入式驱动方信号：enabled_tools 非空 = 调用方已显式声明工具契约。此时白名单内的
   // MCP 工具直接注册，不等 tool_search 发现——省一轮慢速往返（本地模型一轮几十秒），
   // 也避免模型漏走发现步骤。未配白名单（TUI/IDE 常规路径）保持 deferred 原样。
@@ -101,6 +107,8 @@ export async function composeAcpRuntime(config: StepCodeConfig, cwd: string): Pr
     skills,
     skillSection,
     toolSearch,
+    startupToolNames: startupTools.map((t) => t.qualifiedName),
+    manager,
     close: async () => {
       await manager.closeAll();
     },

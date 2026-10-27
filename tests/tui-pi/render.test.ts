@@ -8,7 +8,7 @@
  */
 import chalk from 'chalk';
 import { describe, expect, it, vi } from 'vitest';
-import { TuiMainScreen, visibleWidth } from '@earendil-works/pi-tui';
+import { setKittyProtocolActive, TuiMainScreen, visibleWidth } from '@earendil-works/pi-tui';
 import type { Terminal } from '@earendil-works/pi-tui';
 import { Transcript } from '../../src/tui-pi/Transcript.js';
 import { ItemBlock, extractArgsPreview } from '../../src/tui-pi/blocks.js';
@@ -641,6 +641,24 @@ describe('ActivityLine', () => {
     }
   });
 
+  it('真实 outputTokens 优先于字符估算，并显示工具等待状态', () => {
+    const a = new ActivityLine();
+    a.setBusy(true, Date.now());
+    a.addOutputChars(1_000); // 旧口径会显示约 250 tok
+    a.noteToolActivity('team_merge');
+    a.addOutputTokens(321);
+    const running = plain(a.render(100))[0]!;
+    expect(running).toContain('等待 team_merge');
+    expect(running).toContain('321 tok');
+    expect(running).not.toContain('250 tok');
+    a.addOutputTokens(100);
+    expect(plain(a.render(100))[0]).toContain('421 tok');
+
+    a.endToolActivity();
+    const finished = plain(a.render(100))[0]!;
+    expect(finished).not.toContain('等待 team_merge');
+  });
+
   it('思考预览取尾部 3 行', () => {
     const a = new ActivityLine();
     a.setBusy(true, Date.now());
@@ -893,6 +911,23 @@ describe('贴图键位：Alt+V 与 Ctrl+V 双入口', () => {
     };
     ed.handleInput('\x1b[118;3u');
     expect(alt).toBe(1);
+  });
+
+  it('Kitty 协议已协商时仍接受 Windows 原生链路送来的 legacy Alt+V', () => {
+    setKittyProtocolActive(true);
+    try {
+      const ed = mk();
+      let alt = 0;
+      ed.onAltV = () => {
+        alt += 1;
+        return true;
+      };
+      ed.handleInput('\x1bv');
+      expect(alt).toBe(1);
+      expect(ed.getText()).toBe('');
+    } finally {
+      setKittyProtocolActive(false);
+    }
   });
 
   it('Alt+V 不触发 Esc 路由（否则按贴图会中断回合）', () => {

@@ -1,5 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { terminateProcTree } from '../agent/background/manager.js';
 import type Anthropic from '@anthropic-ai/sdk';
 import { z } from 'zod';
@@ -55,17 +57,27 @@ export function mcpInputSchemaToZod(inputSchema: unknown): z.ZodTypeAny {
 
 /**
  * MCP（Model Context Protocol）接入：连接管理 + list_tools 注册 + call_tool。
- * 配置来源 ~/.step-code/mcp.json 的 mcpServers 表（stdio transport）。
+ * 配置来源 ~/.step-code/mcp.json 的 mcpServers 表（stdio/http/sse transport）。
  */
 
+/** MCP transport：stdio 为隐含基线，http/sse 由 ACP/配置显式声明。 */
+export type McpTransport = 'stdio' | 'http' | 'sse';
+
 export interface McpServerConfig {
-  command: string;
+  /** transport 类型；缺省按 stdio 处理（兼容旧 mcp.json）。 */
+  transport?: McpTransport;
+  /** stdio transport 的命令。 */
+  command?: string;
   args?: string[];
   env?: Record<string, string>;
   cwd?: string;
   enabled?: boolean;
   /** 单个 server 的启动超时（毫秒），缺省 30000。 */
   startupTimeoutMs?: number;
+  /** http/sse transport 的服务地址。 */
+  url?: string;
+  /** http/sse transport 的请求头（record 形式，由 ACP 命名对转换而来）。 */
+  headers?: Record<string, string>;
 }
 
 /** server 连接状态（供 /mcp 面板展示）。 */
@@ -210,23 +222,60 @@ export class McpManager {
     client: Client,
     config: McpServerConfig,
   ): Promise<{ tools: Array<{ name: string; description?: string; inputSchema?: unknown }>; pid: number | null }> {
-    const transport = new StdioClientTransport({
-      command: config.command,
-      args: config.args ?? [],
-      env: { ...process.env, ...(config.env ?? {}) } as Record<string, string>,
-      cwd: config.cwd,
-      stderr: 'pipe',
-    });
+    const transport = this.createTransport(config);
     await client.connect(transport);
     const { tools } = await client.listTools();
     // transport.pid 是 SDK 的 getter（stdio.d.ts:79），连接成功后即有值；server 随后
     // 退出则为 null。测试里没有真 transport，取到 undefined 一并归一成 null。
-    return { tools, pid: transport.pid ?? null };
+    const pid = transport instanceof StdioClientTransport ? transport.pid ?? null : null;
+    return { tools, pid };
+  }
+
+  /** 按 transport 建 client transport。stdio 保持旧行为；http/sse 走官方 SDK。 */
+  private createTransport(config: McpServerConfig): StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport {
+    const transport = config.transport ?? 'stdio';
+    if (transport === 'stdio') {
+      if (typeof config.command !== 'string' || config.command.length === 0) {
+        throw new Error('stdio MCP server 缺少 command');
+      }
+      return new StdioClientTransport({
+        command: config.command,
+        args: config.args ?? [],
+        env: { ...process.env, ...(config.env ?? {}) } as Record<string, string>,
+        cwd: config.cwd,
+        stderr: 'pipe',
+      });
+    }
+    if (typeof config.url !== 'string' || config.url.length === 0) {
+      throw new Error(`${transport} MCP server 缺少 url`);
+    }
+    const requestInit: RequestInit | undefined = config.headers === undefined ? undefined : { headers: config.headers };
+    const url = new URL(config.url);
+    return transport === 'http'
+      ? new StreamableHTTPClientTransport(url, { requestInit })
+      : new SSEClientTransport(url, { requestInit });
   }
 
   /** 各 server 的当前状态（pending/connected/failed/disabled + 错误摘要 + 工具数），供 /mcp 展示。 */
   statuses(): McpServerState[] {
     return [...this.states.values()];
+  }
+
+  /**
+   * 关闭单个已连接 server（会话级 MCP 用）。失败不抛出：连接可能早已断开。
+   * 同步清掉 servers/states 登记，避免同名 server 复用时读到陈旧状态。
+   */
+  async closeServer(name: string): Promise<void> {
+    const s = this.servers.get(name);
+    if (s !== undefined) {
+      try {
+        await s.client.close();
+      } catch {
+        // 已断开或从未连上，close 报错属预期
+      }
+      this.servers.delete(name);
+    }
+    this.states.delete(name);
   }
 
   /**

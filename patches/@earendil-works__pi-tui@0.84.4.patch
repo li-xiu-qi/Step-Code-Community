@@ -62,7 +62,7 @@ index d6daf16e4df7a99172b2d62803e1ca6fc6c6fd33..780c027097ff2b444a35f2ff1390605c
          this.overscroll = options.overscroll ?? "chain";
          this.currentScrollbar = options.scrollbar ?? "hidden";
          this.scrollbarStyle = options.scrollbarStyle ?? ((text) => `\x1b[100m${text}\x1b[49m`);
-+        // 轨道样式默认值对齐 Kimi Code 的 @moonshot-ai/pi-tui：轨道用亮黑（SGR 90），
++        // 轨道样式默认值：轨道用亮黑（SGR 90），
 +        // thumb 默认用白（SGR 37）。早前本站没有轨道概念，只有 thumb 一条线。
 +        this.scrollbarTrackStyle = options.scrollbarTrackStyle ?? ((text) => `\x1b[90m${text}\x1b[39m`);
          this.scrollbarHideDelayMs = Math.max(0, Math.floor(options.scrollbarHideDelayMs ?? 1000));
@@ -94,7 +94,7 @@ index 6661b31cfacfef8e3385fd12da9626e851d97e96..b18fb5d5c1617bb209b3605072c3fd81
  }
 -function styleScrollbarCell(line, column, totalWidth, style) {
 +/**
-+ * 滚动条绘制：对齐 Kimi Code 的 @moonshot-ai/pi-tui 方案（packages/pi-tui/src/layout.ts）。
++ * 滚动条绘制：固定最右列，整条轨道都画字符，保留目标格原有背景色。
 + *
 + * 与本站早前自绘方案（左四分之一块 U+258E + hover 扩到 2 列）的差异，也是换成它的理由：
 + *   - 列位固定为最右一列，不随 hover 左右位移。旧方案 hover 时 column 左移，thumb 位置
@@ -137,7 +137,7 @@ index 6661b31cfacfef8e3385fd12da9626e851d97e96..b18fb5d5c1617bb209b3605072c3fd81
          return undefined;
      const contentHeight = box.children[0]?.rect.height ?? box.scrollContentLines?.length ?? 0;
      const trackHeight = box.rect.height;
-+    // auto 模式下滚动条默认隐藏，但鼠标靠近时要能揭示它（Kimi 的 includeHiddenAuto 语义）。
++    // auto 模式下滚动条默认隐藏，但鼠标靠近时要能揭示它。
 +    // 判据是「内容超过一屏」而不是 isScrollbarVisible，否则隐藏态永远命中不了。
 +    const canRevealHiddenAuto = includeHiddenAuto && box.scrollView.scrollbar === "auto" && contentHeight > trackHeight;
 +    if (!box.scrollView.isScrollbarVisible && !canRevealHiddenAuto)
@@ -162,7 +162,7 @@ index 6661b31cfacfef8e3385fd12da9626e851d97e96..b18fb5d5c1617bb209b3605072c3fd81
      const maxScrollTop = Math.max(0, contentHeight - trackHeight);
      const maxThumbTop = trackHeight - thumbHeight;
      const thumbOffset = maxScrollTop === 0 ? 0 : Math.round((box.scrollView.scrollTop / maxScrollTop) * maxThumbTop);
-+    // 列位固定为最右一列，不随 hover 变化（Kimi 同此）。早期方案 hover 时把 thumb 扩到
++    // 列位固定为最右一列，不随 hover 变化。早期方案 hover 时把 thumb 扩到
 +    // 2 列、column 左移，thumb 位置跳变，是「一会儿长一会儿短」观感的一部分；且块字符
 +    // 宽度只有 1/2 列两档，跳变生硬。现在 hover 只换字符不换列位。
      const column = box.rect.x + box.rect.width - 1;
@@ -280,7 +280,7 @@ index 8bfcffd4dd99653930ec0a88055c18e14943e363..03779ebf385a5122c7290761a917c606
              const box = getScrollViewBox(this.currentLayout, scrollView);
 -            const geometry = box ? getScrollbarGeometry(box) : undefined;
 +            const geometry = box ? getScrollbarGeometry(box, includeHiddenAuto) : undefined;
-+            // 命中判定对齐 Kimi：x 严格等于滚动条列，y 覆盖整条轨道（不只是 thumb 身体），
++            // 命中判定：x 严格等于滚动条列，y 覆盖整条轨道（不只是 thumb 身体），
 +            // 这样点击轨道空白处也能跳转（grabOffset 为负时 clamp 到 0，即点上方滚到顶）。
 +            // includeHiddenAuto 让 auto 模式隐藏态也能被命中并揭示，否则永远 hover 不出来。
              if (geometry &&
@@ -298,7 +298,7 @@ index 8bfcffd4dd99653930ec0a88055c18e14943e363..03779ebf385a5122c7290761a917c606
      updateScrollbarHover(x, y) {
 -        this.setScrollbarHover(this.getScrollbarTargetAt(x, y)?.scrollView);
 +        // includeHiddenAuto=true：auto 模式滚动条默认隐藏，鼠标靠近时要能揭示。
-+        // 不传这个参数时隐藏态命中不了，hover 永远出不来（Kimi 同此）。
++        // 不传这个参数时隐藏态命中不了，hover 永远出不来。
 +        this.setScrollbarHover(this.getScrollbarTargetAt(x, y, true)?.scrollView);
      }
      stopScrollbarHover() {
@@ -654,3 +654,15 @@ index 9621f90fa35d800a46107274853c71bbc8c654f6..bbcd5b2ff56a6d6a3dc96bc84a7cbefb
      return width;
  }
  /** Remove ANSI, OSC, and APC control sequences while preserving visible text. */
+diff --git a/dist/utils.js b/dist/utils.js
+--- a/dist/utils.js
++++ b/dist/utils.js
+@@ -959,4 +959,8 @@ export function truncateToWidth(text, maxWidth, ellipsis = "...", pad = false) {
+     if (text.length === 0) {
+         return pad ? " ".repeat(maxWidth) : "";
+     }
++    const cachedTextWidth = widthCache.get(text);
++    if (cachedTextWidth !== undefined && cachedTextWidth <= maxWidth) {
++        return pad ? text + " ".repeat(maxWidth - cachedTextWidth) : text;
++    }
+     const ellipsisWidth = visibleWidth(ellipsis);

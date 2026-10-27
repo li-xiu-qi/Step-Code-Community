@@ -11,6 +11,8 @@
 import type { BackgroundTask } from '../agent/background/manager.js';
 import type { GoalState } from '../agent/goal/mode.js';
 import type { StoredMessage } from '../agent/message.js';
+import { missionStatusWithTiming } from '../agent/team/status.js';
+import type { TeamMission } from '../agent/team/types.js';
 import { extractUserText } from '../chat/backtrack.js';
 import { formatMemoryEntryLine, measureMemoryIndex, MEMORY_INDEX_BUDGET, scanMemory } from '../agent/memory.js';
 import { formatCount, formatDuration } from '../chat/duration.js';
@@ -105,8 +107,10 @@ export function formatGoalPanel(g: GoalState, now: number): string {
 export function formatTeamStatus(
   base: string,
   dir: string,
-  missions: readonly { id: string; status: string; title: string; kind: string; scope: readonly string[]; deps: readonly string[] }[],
+  missions: readonly { id: string; status: TeamMission['status']; title: string; kind: string; scope: readonly string[]; deps: readonly string[]; startedAt?: string; endedAt?: string }[],
+  now = Date.now(),
 ): string {
+  const byId = new Map(missions.map((m) => [m.id, m]));
   const body =
     missions.length === 0
       ? t('commandText.team.noMissions')
@@ -115,7 +119,12 @@ export function formatTeamStatus(
             (m) =>
               t('commandText.team.missionLine', {
                 id: m.id,
-                status: m.status,
+                status: missionStatusWithTiming(
+                  m,
+                  now,
+                  m.deps.filter((id) => byId.get(id)?.status !== 'merged'),
+                  getLocale() === 'zh' ? '（排队）' : ' (queued)',
+                ),
                 title: m.title,
                 kind: m.kind,
                 scope: m.scope.length > 0 ? m.scope.join(getLocale() === 'zh' ? '、' : ', ') : t('commandText.team.noScope'),
@@ -148,15 +157,16 @@ export function formatCronJobs(
  * 只有 origin.kind === 'user' 的消息算可撤销的轮（hook 注入、cron 触发、
  * 续接注入这些不是用户发的，不占轮次）。
  */
-export function collectUndoTurns(history: readonly StoredMessage[]): { turns: number; label: string }[] {
-  const out: { turns: number; label: string }[] = [];
+export function collectUndoTurns(history: readonly StoredMessage[]): { turns: number; label: string; message: StoredMessage }[] {
+  const out: { turns: number; label: string; message: StoredMessage }[] = [];
   let count = 0;
   for (let i = history.length - 1; i >= 0; i--) {
     const m = history[i]!;
     if (m.origin.kind !== 'user') continue;
     count += 1;
     const summary = extractUserText(m).replace(/\s+/g, ' ').trim();
-    out.push({ turns: count, label: summary.length > 46 ? summary.slice(0, 43) + '...' : summary });
+    // label 只供列表展示；Tab 取回必须用完整 message，否则长输入会被 46 字摘要截断，图片也会丢。
+    out.push({ turns: count, label: summary.length > 46 ? summary.slice(0, 43) + '...' : summary, message: m });
   }
   return out;
 }

@@ -56,12 +56,18 @@ export class TeamMode {
 
   /** 从快照恢复（resume）。目录被删或团队已关闭（teardown/exit 落过 closedAt）时静默降级为未激活。 */
   async restore(snap: TeamSnapshot | null | undefined): Promise<void> {
-    if (snap === null || snap === undefined) return;
+    // resume 可能从「有 team」切到「无 team」或已关闭档案；旧 store 不能继续留在内存里。
+    if (snap === null || snap === undefined) {
+      if (this.store !== null) this.deactivate();
+      return;
+    }
     const store = new TeamStore(snap.dir, snap.repoRoot);
     if (await store.isOpen()) {
       this.store = store;
       // restore 可能在 listener 注册后才完成（异步），激活要广播，否则状态栏徽标不亮
       this.listener?.(true);
+    } else if (this.store !== null) {
+      this.deactivate();
     }
   }
 }

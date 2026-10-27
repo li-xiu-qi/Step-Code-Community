@@ -72,8 +72,10 @@ import { canOverwriteTitle, generateSessionTitle } from '../session/title.js';
 import { TerminalTitleWriter } from '../chat/terminalTitle.js';
 import { aggregateFromCache, loadUsageCache, refreshUsageCache } from '../session/usageCache.js';
 import { aggregateModelUsage, aggregateSubagentUsage, DEFAULT_BUCKET_LIMIT, type UsageTimeBucket } from '../session/usageReport.js';
+import { buildSkillUsageReport } from '../session/skillActivationCommand.js';
+import { formatSkillUsageReport } from '../chat/skillUsagePanel.js';
 import type { WireEvent } from '../agent/wirelog.js';
-import { renderSkillActivation, skillListing, type SkillRegistry } from '../skill/registry.js';
+import { renderSkillActivation, skillListing, SKILL_LISTING_BUDGET, type SkillRegistry } from '../skill/registry.js';
 import type { ReflectOptions } from '../agent/reflect.js';
 import { REFLECT_EMPTY_HISTORY, REFLECT_NO_FINDINGS, runReflect } from '../agent/reflect.js';
 import type { DreamOptions } from '../agent/dream.js';
@@ -113,11 +115,13 @@ import { computeCtrlSSteer } from './steer.js';
 import { ChatAutocompleteProvider } from './completion.js';
 import { parseSGRMouse } from './mouseEvents.js';
 import { clipboardToolHint, readClipboardImage } from '../chat/clipboardImage.js';
-import { countHistoryImages, extractImageContent, formatImagePathText, ImageAttachmentStore } from '../chat/imageAttachment.js';
+import { countHistoryImages, extractImageContent, formatImagePathText, ImageAttachmentStore, recallUserInput } from '../chat/imageAttachment.js';
 import { askLine, modelItems, modelTabs, showPicker, agentItems, sessionItems, thinkItems, type PickerOverlay } from './pickers.js';
 import { StreamBuffer } from '../chat/streamBuffer.js';
 import { appendText, settleThinking } from '../chat/streamReducer.js';
 import { generateContextReport } from '../chat/contextReport.js';
+import { contextTokenCacheKey } from '../chat/contextTokenCache.js';
+import { countContextTokens, type ContextTokenCounts } from '../provider/tokenCount.js';
 import { TableHoldback } from '../chat/tableHoldback.js';
 import { composeSystem } from '../chat/composeSystem.js';
 import { toAnthropicTools } from '../tools/index.js';
@@ -337,8 +341,10 @@ export class PiChat {
   private dreamTurnCount = 0;
 
   private readonly history: StoredMessage[] = [];
-  /** input prompt 历史（正序，末尾最新）。按工作目录隔离存储。 */
+  /** 当前会话的输入导航（正序，末尾最新）；斜杠命令只保留本次运行内的文本。 */
   private readonly promptHistory: string[] = [];
+  /** 与 promptHistory 对齐；真实用户消息用于选中时恢复图片，纯命令项为 undefined。 */
+  private readonly promptHistoryMessages: Array<StoredMessage | undefined> = [];
   /** prompt history 导航游标。 */
   private navState = initialNavState();
   private session: SessionData;
@@ -510,6 +516,24 @@ export class PiChat {
    * 纯字符估算（不含 system 与 tools，实测低估一半），单回合纯对话轮于是永远判不出该压缩。
    */
   private measuredLen = 0;
+  /**
+   * `/context` tokenizer 计数的一槽缓存。键是 system+tools+messages+渠道身份的哈希，
+   * 输入不变时重复查看不再触发 StepFun 网络计数或 OpenAI tokenizer 加载。只缓存成功结果；
+   * 失败仍返回 null 让报告回退本地估算，下次输入变化或重试可再拿。
+   */
+  private contextTokenCache: { key: string; counts: ContextTokenCounts } | null = null;
+  /** model.usage wire 事件全量累积（/context 报告用，整个 session）。 */
+  private recentUsage: Array<{
+    totalTokens: number;
+    billedTokens: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheCreationTokens: number;
+    estimatedTokens: number;
+    frameworkTokens: number;
+    stopReason: string;
+  }> = [];
   private exitPrimed = false;
   private exitPrimedTimer: ReturnType<typeof setTimeout> | undefined;
   /**
@@ -562,6 +586,7 @@ export class PiChat {
   constructor(deps: PiChatDeps) {
     this.deps = deps;
     this.session = deps.session;
+    this.deps.ctx.sessionId = this.session.id;
     this.provider = deps.provider;
     this.model = deps.model;
     this.maxContextSize = deps.maxContextSize;
@@ -581,6 +606,7 @@ export class PiChat {
     const filtered = PiChat.filterUserMessages(deps.session.queue ?? []);
     this.queue = [...filtered];
     this.history = [...deps.session.messages];
+    this.rebuildPromptHistory();
 
     this.terminal = new ProcessTerminal();
     this.tui = new TuiAltScreen(this.terminal, undefined, undefined, {
@@ -629,6 +655,9 @@ export class PiChat {
       if (this.promptActive) return undefined; // 弹层（askLine/picker/审批）自己的输入优先
       const mouse = parseSGRMouse(data);
       if (mouse === undefined) return undefined;
+      // 与 ChatEditor 的 raw 日志分开：空白点击会由视口层消费，本来到不了编辑器。
+      // 记录全局路由这一跳，才能用真实 stdin 区分「输入未到」与「合法地无重绘」。
+      mouseDebug(`tap=${JSON.stringify(mouse)}`);
       // 预览开着：SGR 鼠标全部转给浮层自己处理。库层 handleViewportInput 对
       // press/release 无条件 consume（wheel 才让行），浮层在正常分发路径上永远收不到
       // 点击；不在这里转发，工具栏按钮、拖拽平移、点卡片外关闭全是死的。
@@ -737,7 +766,7 @@ export class PiChat {
         const r = navigateHistory(this.promptHistory, this.navState, -1, this.editor.getText());
         if (r.text !== undefined) {
           this.navState = r.state;
-          this.editor.setText(r.text);
+          this.recallPromptNavigation(r.state.index, r.text);
           return true;
         }
         return false;
@@ -748,7 +777,7 @@ export class PiChat {
         const r = navigateHistory(this.promptHistory, this.navState, 1, this.editor.getText());
         if (r.text !== undefined) {
           this.navState = r.state;
-          this.editor.setText(r.text);
+          this.recallPromptNavigation(r.state.index, r.text);
           return true;
         }
         return false;
@@ -1257,9 +1286,12 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
       },
       close,
       requestRender: () => this.tui.requestRender(),
+      viewportRows: () => this.tui.terminal.rows ?? 24,
       openOriginal: () => this.openImageOriginal(img),
     });
-    this.imagePreviewHandle = this.tui.showOverlay(overlay, { width: '95%', maxHeight: '95%', anchor: 'center' });
+    // 浮层组件自己负责 95% 卡片与居中；外层铺满视口，既保留完整高度，也让
+    // 组件登记的鼠标坐标与终端坐标同原点，避免两层 95% 偏移造成命中错位。
+    this.imagePreviewHandle = this.tui.showOverlay(overlay, { width: '100%', maxHeight: '100%', anchor: 'top-left', margin: 0 });
     this.imagePreviewOverlay = overlay;
     this.imagePreviewHandle.focus();
     this.tui.requestRender();
@@ -1655,6 +1687,20 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     } catch {
       // 持久化失败不打断会话
     }
+    // 追踪最近的 model.usage 事件，供 /context 报告展示真实 API token 数据
+    if (event.type === 'model.usage') {
+      this.recentUsage.push({
+        totalTokens: event.totalTokens,
+        billedTokens: event.billedTokens,
+        inputTokens: event.inputTokens ?? 0,
+        outputTokens: event.outputTokens ?? 0,
+        cacheReadTokens: event.cacheReadTokens ?? 0,
+        cacheCreationTokens: event.cacheCreationTokens ?? 0,
+        estimatedTokens: event.estimatedTokens,
+        frameworkTokens: event.frameworkTokens,
+        stopReason: event.stopReason,
+      });
+    }
     // 内存泄漏根因修复（2026-08-17）：compaction（自动 + 手动）只压缩 this.history，
     // 原来从不重建 Transcript——blocks 数组持续累积 ItemBlock（各持 cachedLines + Markdown
     // 实例），history 反复压回 ~79 条但渲染快照不解绑，4GB 堆全活对象、会话才 240KB 即此因。
@@ -1662,6 +1708,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     // （同一引用），据此重建转录块，旧块失去引用即被 GC。仅 full 压缩发此事件（micro
     // 不发），且 compaction 只在回合边界、无在途条目，重建安全。
     if (event.type === 'context.apply_compaction') {
+      this.releaseCompactedPromptMessages();
       this.transcript.reset(historyToDisplayItems(this.history, undefined).items);
     }
   }
@@ -1683,6 +1730,35 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
    * 反查。旧实现二者混在一个 queue 里，必须靠「正文是不是通知」来跳过系统注入。
    * 取回成功返回 true，队列空返回 false（让 ↑ 下传）。
    */
+  /** 切换/恢复会话后从结构化历史重建方向键导航，不在重建阶段登记图片。 */
+  private rebuildPromptHistory(): void {
+    this.promptHistory.length = 0;
+    this.promptHistoryMessages.length = 0;
+    for (const msg of this.history) {
+      if (msg.origin.kind !== 'user') continue;
+      // 这里只给导航器一个文本槽位；真正选中时才 rehydrate，避免启动就把所有历史图读进内存。
+      this.promptHistory.push(extractUserText(msg));
+      this.promptHistoryMessages.push(msg);
+    }
+    this.navState = initialNavState();
+  }
+
+  /** 压缩删除旧消息后同步释放导航持有的结构化引用，文本导航与待发队列不受影响。 */
+  private releaseCompactedPromptMessages(): void {
+    const live = new Set(this.history.map((msg) => msg.id));
+    for (let i = 0; i < this.promptHistoryMessages.length; i += 1) {
+      const msg = this.promptHistoryMessages[i];
+      if (msg !== undefined && !live.has(msg.id)) this.promptHistoryMessages[i] = undefined;
+    }
+  }
+
+  /** 方向键选中真实消息时走与 /history 相同的图片恢复；翻回草稿则原样恢复文本。 */
+  private recallPromptNavigation(index: number, fallback: string): void {
+    const msg = index >= 0 ? this.promptHistoryMessages[index] : undefined;
+    if (msg !== undefined) this.recallInputFromMessage(msg);
+    else this.editor.setText(fallback);
+  }
+
   private recallQueuedOne(): boolean {
     if (!this.busy || this.editor.getText() !== '' || this.queue.length === 0) return false;
     const recalled = this.queue[this.queue.length - 1]!;
@@ -1794,16 +1870,27 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
    * 模型还记得那一轮。两个纯函数（computeBacktrack / truncateItemsAtLastUser）迁移时
    * 就在 chat/ 里躺着，一直没有调用点。
    */
+  /** 把历史里的完整用户输入放回编辑器；图片恢复原附件，缺失时明确报数。 */
+  private recallInputFromMessage(msg: StoredMessage): void {
+    const recalled = recallUserInput(msg.message.content, this.images, this.deps.store.attachments, this.session.cwd);
+    this.editor.setText(recalled.text);
+    if (recalled.missingImageCount > 0) {
+      this.push({ kind: 'error', text: t('app.image.recallMissing', { count: recalled.missingImageCount }) });
+    }
+  }
+
   private performBacktrack(): void {
     this.cancelBacktrackPrimed();
     const result = computeBacktrack(this.history);
     if (result === null) return;
+    const cut = this.history[result.history.length];
     this.history.length = 0;
     this.history.push(...result.history);
     this.transcript.reset(truncateItemsAtLastUser(this.transcript.items()));
     // 回滚后的历史要落盘，否则重启又把已撤销的那轮读回来
     this.persist();
-    this.editor.setText(result.prefill);
+    if (cut !== undefined) this.recallInputFromMessage(cut);
+    else this.editor.setText(result.prefill);
     // 用量基准跟着回退：不重算的话状态栏还显示回滚前的 context 占用
     this.measuredLen = Math.min(this.measuredLen, this.history.length);
     this.syncStatus();
@@ -2221,6 +2308,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     // getText 而测试全绿）。
     let text = resolveSubmitText(this.editor, raw);
     this.editor.setText('');
+    this.navState = initialNavState();
     if (text === '') return;
     // 浏览子 agent 历史时输入了新内容：先退出浏览恢复主会话视图，再正常发送。
     // 静默恢复（不 push note）——用户刚看完子会话，追问一句话就该直接进主会话上下文。
@@ -2232,8 +2320,10 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     const isBang = text.startsWith('!') && text.length > 1;
     // 历史隔离：shell 命令不进提示词历史（↑ 取回的是对话草稿，不是一次性命令）
     if (!isBang) {
-      this.editor.addToHistory(text);
+      // 导航统一走当前会话的 promptHistory，不再同时写父类 Editor 的全局历史。
+      // 两套历史并存会让 /new 后的 ↑ 回落到旧会话原始占位符。
       this.promptHistory.push(text);
+      this.promptHistoryMessages.push(undefined);
     }
 
     if (text.startsWith('/')) {
@@ -2513,7 +2603,11 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
       }
 
       case 'context':
-        this.push({ kind: 'note', text: this.buildContextReport() });
+        void this.showContextReport();
+        return;
+
+      case 'heapdump':
+        this.runHeapDump();
         return;
 
       case 'tasks':
@@ -2799,7 +2893,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
         this.persist();
         this.push({
           kind: 'note',
-          text: `已清理 ${removed.length} 个工作间${kept.length > 0 ? `\n保留（有未提交改动）：${kept.join('、')}` : ''}`,
+          text: `已清理 ${removed.length} 个工作间${kept.length > 0 ? `\n保留：${kept.join('、')}` : ''}`,
         });
         return;
       }
@@ -3151,7 +3245,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     if (arg === '') {
       // Tab = 只把那条输入取回输入框，不动历史：
       // 「我想改一版重发」与「我要撤销这段对话」是两件事，只给 Enter 会逼用户先撤销
-      let recallOnly: string | null = null;
+      let recallOnly: StoredMessage | null = null;
       const picked = await this.showInlinePicker({
         title: '回退到哪一条输入之前',
         items: turns.map((t) => ({
@@ -3163,12 +3257,12 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
         onKey: (data, selected) => {
           if (!matchesKey(data, 'tab') || selected === null) return false;
           const turn = turns.find((t) => String(t.turns) === selected.value);
-          recallOnly = turn?.label ?? '';
+          if (turn !== undefined) recallOnly = turn.message;
           return true;
         },
       });
       if (recallOnly !== null) {
-        this.editor.setText(recallOnly);
+        this.recallInputFromMessage(recallOnly);
         this.push({ kind: 'note', text: '已把那条输入取回输入框（历史未改动）' });
         this.tui.requestRender();
         return;
@@ -3189,7 +3283,6 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     }
     // 被撤销的最早那条消息正好在截断点上（computeUndo 从 user 消息处切）
     const cut = this.history[result.history.length];
-    const prefill = cut === undefined ? '' : extractUserText(cut);
     const removed = this.history.length - result.history.length;
     this.history.length = 0;
     this.history.push(...result.history);
@@ -3223,11 +3316,11 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
       ],
       replay.foldedTurns,
     );
+    // 被撤销的那条完整输入放回编辑器，方便改一版重发（含图片，不用截断后的列表摘要）。
+    if (cut !== undefined) this.recallInputFromMessage(cut);
     this.syncStatus();
     this.tui.invalidate();
     this.tui.renderNow(true);
-    // 被撤销的那条输入放回编辑器，方便改一版重发
-    if (prefill !== '') this.editor.setText(prefill);
   }
 
   // ---------------------------------------------------------------- 技能 / 子 agent / 反思
@@ -3240,6 +3333,22 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
    */
   private async runSkill(args: string): Promise<void> {
     const registry = this.deps.skillsRef.current;
+    if (args === 'usage' || args === 'usage global') {
+      const scope = args === 'usage global' ? 'global' : 'cwd';
+      this.push({ kind: 'note', text: t('app.skillUsage.indexing', { scope: t(`app.skillUsage.scope.${scope}`) }) });
+      const report = await buildSkillUsageReport({
+        cwd: this.deps.ctx.cwd,
+        scope,
+        registry,
+        listingBudget: this.deps.config.skillListingBudget ?? SKILL_LISTING_BUDGET,
+      });
+      this.push({ kind: 'note', text: formatSkillUsageReport(report) });
+      return;
+    }
+    if (args.startsWith('usage ')) {
+      this.push({ kind: 'note', text: '用法：/skill usage [global]' });
+      return;
+    }
     const names = [...registry.skills.keys()];
     if (args === '') {
       if (names.length === 0) {
@@ -3722,15 +3831,55 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     }
   }
 
-  /** `/context` 命令：显示当前上下文窗口的 token 分解。 */
-  private buildContextReport(): string {
+  /** `/context` 命令：显示当前上下文窗口的 token 分解。tokenizer 计数需要网络往返，故走异步。 */
+  private async showContextReport(): Promise<void> {
+    this.push({ kind: 'note', text: '正在统计上下文 token…' });
+    try {
+      const text = await this.buildContextReport();
+      this.push({ kind: 'note', text });
+    } catch (e) {
+      this.push({ kind: 'error', text: `上下文分析失败：${(e as Error).message}` });
+    }
+  }
+
+  private async buildContextReport(): Promise<string> {
     try {
       const skills = skillListing(this.deps.skillsRef.current, this.deps.config.skillListingBudget);
       const subagents = subagentListing([...this.deps.subagentRegistry.values()]);
       const memory = this.deps.config.memory?.enabled === true
         ? memorySection(scanMemory(this.deps.ctx.cwd))
         : '';
-      return generateContextReport({
+      const system = composeSystem({
+        prefix: this.deps.systemPrefix,
+        skills,
+        subagents,
+        agentsMd: this.deps.agentsMd,
+        memory,
+        sessionContext: this.sessionContext,
+      });
+      const tools = toAnthropicTools();
+      const cacheMessages = this.history.map((m) => m.message);
+      // tokenizer 精确计数：与真实请求同构；失败/非 StepFun 端点返回 null，报告回退本地估算。
+      // 同一份上下文重复查看时命中一槽缓存，避免重复付 StepFun 网络计数或 OpenAI BPE 加载成本。
+      const cacheKey = contextTokenCacheKey({
+        config: this.deps.config,
+        system,
+        tools,
+        messages: cacheMessages,
+      });
+      const cached = this.contextTokenCache;
+      const tokenCounts = cached !== null && cached.key === cacheKey
+        ? cached.counts
+        : await countContextTokens({
+            config: this.deps.config,
+            system,
+            tools,
+            messages: cacheMessages,
+          });
+      if (tokenCounts !== null && (cached === null || cached.key !== cacheKey)) {
+        this.contextTokenCache = { key: cacheKey, counts: tokenCounts };
+      }
+      const report = generateContextReport({
         prefix: this.deps.systemPrefix,
         skills,
         subagents,
@@ -3739,10 +3888,122 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
         sessionContext: this.sessionContext,
         messages: this.history,
         maxContextSize: this.maxContextSize,
+        reserveTokens: this.deps.config.compaction.reservedTokens,
+        system,
+        tools,
+        tokenCounts,
       });
+      // 追加真实 API token 数据（来自 model.usage wire 事件）
+      if (this.recentUsage.length > 0) {
+        return report + '\n\n' + this.buildRealUsageSection();
+      }
+      return report;
     } catch (e) {
       return `上下文分析失败：${(e as Error).message}`;
     }
+  }
+
+  /**
+   * /heapdump：导出 V8 堆快照到诊断目录。
+   *
+   * 用途：用户反馈内存异常时，让用户手动触发一次堆快照，事后用 Chrome DevTools
+   * 或 v8.getHeapSnapshot 分析。快照文件动辄几百 MB，落在 ~/.step-code/ 而不是
+   * 工作目录。
+   *
+   * 与崩溃时的自动 heapsnapshot 区别：那个只在撞堆上限时触发（--heapsnapshot-near-heap-limit），
+   * 这个让用户在任意时刻手动触发，适合「感觉变慢了但没崩」的场景。
+   */
+  private runHeapDump(): void {
+    void (async () => {
+      try {
+        const v8 = await import('node:v8');
+        const path = await import('node:path');
+        const { diagDir } = await import('../lifecycle.js');
+        const dir = diagDir();
+        const file = path.join(dir, `heapdump-${Date.now()}.heapsnapshot`);
+        const heap = v8.default.getHeapStatistics();
+        const usedMB = (heap.used_heap_size / 1024 / 1024).toFixed(1);
+        const limitMB = (heap.heap_size_limit / 1024 / 1024).toFixed(0);
+        this.push({
+          kind: 'note',
+          text: `正在导出堆快照（当前堆 ${usedMB}MB / 上限 ${limitMB}MB）…\n目标：${file}`,
+        });
+        v8.default.writeHeapSnapshot(file);
+        this.push({
+          kind: 'note',
+          text: `堆快照已导出：${file}\n用 Chrome DevTools → Memory → Load 打开分析。`,
+        });
+      } catch (e) {
+        this.push({ kind: 'note', text: `堆快照导出失败：${(e as Error).message}` });
+      }
+    })();
+  }
+
+  /** 基于最近 model.usage 事件生成真实 API token 数据段。 */
+  private buildRealUsageSection(): string {
+    const usages = this.recentUsage;
+    const latest = usages[usages.length - 1]!;
+    const totalTurns = usages.length;
+    const sumInput = usages.reduce((s, u) => s + u.inputTokens, 0);
+    const sumOutput = usages.reduce((s, u) => s + u.outputTokens, 0);
+    const sumCacheRead = usages.reduce((s, u) => s + u.cacheReadTokens, 0);
+    const sumBilled = usages.reduce((s, u) => s + u.billedTokens, 0);
+    const sumTotal = usages.reduce((s, u) => s + u.totalTokens, 0);
+    const avgFramework = usages.reduce((s, u) => s + u.frameworkTokens, 0) / totalTurns;
+    const avgEst = usages.reduce((s, u) => s + u.estimatedTokens, 0) / totalTurns;
+    const cacheHitRate = sumTotal > 0 ? (sumCacheRead / sumTotal * 100) : 0;
+    const billedPct = sumTotal > 0 ? (sumBilled / sumTotal * 100) : 0;
+    const savings = sumBilled > 0 ? (sumTotal / sumBilled) : 0;
+
+    const lines: string[] = [];
+    lines.push('真实 API token 数据（最近 ' + totalTurns + ' 轮）');
+    lines.push('');
+    lines.push('  总 totalTokens:  ' + sumTotal.toLocaleString('en-US'));
+    lines.push('  总 billedTokens: ' + sumBilled.toLocaleString('en-US') + ' (' + billedPct.toFixed(1) + '%)');
+    lines.push('  缓存命中率:     ' + cacheHitRate.toFixed(1) + '%');
+    lines.push('  缓存节省倍数:   ' + savings.toFixed(1) + 'x');
+    lines.push('');
+    lines.push('  平均每轮组成:');
+    const avgTotal = sumTotal / totalTurns;
+    lines.push('    framework (静态):  ' + Math.round(avgFramework).toLocaleString('en-US') + '  (' + (avgFramework / avgTotal * 100).toFixed(1) + '%)');
+    lines.push('    对话历史 (动态):  ' + Math.round(avgEst).toLocaleString('en-US') + '  (' + (avgEst / avgTotal * 100).toFixed(1) + '%)');
+    lines.push('    本轮 input:       ' + Math.round(sumInput / totalTurns).toLocaleString('en-US'));
+    lines.push('    本轮 output:      ' + Math.round(sumOutput / totalTurns).toLocaleString('en-US'));
+    lines.push('');
+
+    // 最新一轮快照
+    lines.push('  最新一轮:');
+    lines.push('    total=' + latest.totalTokens.toLocaleString('en-US')
+      + '  input=' + latest.inputTokens.toLocaleString('en-US')
+      + '  output=' + latest.outputTokens.toLocaleString('en-US')
+      + '  cacheRead=' + latest.cacheReadTokens.toLocaleString('en-US')
+      + '  billed=' + latest.billedTokens.toLocaleString('en-US'));
+    lines.push('');
+
+    // 浪费模式
+    const warnings: string[] = [];
+    if (latest.cacheReadTokens === 0 && latest.totalTokens > 10000) {
+      warnings.push('  最新一轮缓存未命中（冷启动），全部 token 按计费');
+    }
+    const largeOutputs = usages.filter(u => u.outputTokens > 2000);
+    if (largeOutputs.length > 0) {
+      warnings.push('  大输出轮次: ' + largeOutputs.length + ' 轮 output > 2000 tokens');
+    }
+    const largeInputs = usages.filter(u => u.inputTokens > 5000);
+    if (largeInputs.length > 0) {
+      warnings.push('  大输入轮次: ' + largeInputs.length + ' 轮 input > 5000 tokens（可能是大量工具返回）');
+    }
+    if (avgFramework / avgTotal > 0.5) {
+      warnings.push('  framework 占比过高 (' + (avgFramework / avgTotal * 100).toFixed(0) + '%)，短会话摊不薄静态开销');
+    }
+    if (warnings.length > 0) {
+      lines.push('  浪费提示:');
+      for (const w of warnings) lines.push(w);
+    } else {
+      lines.push('  未检测到明显浪费模式');
+    }
+
+    return lines.join('\n');
   }
 
   private runMemory(arg: string): void {
@@ -3800,19 +4061,37 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
       return;
     }
     this.push({ kind: 'note', text: `⚡ /run: ${command}` });
-    const { execSync } = await import('node:child_process');
-    let output: string;
+    const previousController = this.controller;
+    const wasBusy = this.busy;
+    const controller = previousController ?? new AbortController();
+    if (!wasBusy) {
+      this.controller = controller;
+      this.busy = true;
+      this.activity.setBusy(true);
+      this.syncStatus();
+      this.tui.requestRender();
+    }
+    let output = '';
+    let isError = false;
     try {
-      output = execSync(command, {
-        cwd: this.deps.ctx.cwd,
-        encoding: 'utf8',
-        timeout: 60_000,
-        maxBuffer: 10 * 1024 * 1024,
-        stdio: 'pipe',
-      });
-    } catch (e: unknown) {
-      const err = e as { stdout?: string; stderr?: string; message?: string };
-      output = (err.stdout ?? '') + (err.stderr ?? '') || (err.message ?? String(e));
+      // 复用 bash 的 shell 解析与中断链；保留 /run 的 60 秒超时，不自动转后台。
+      const result = await bashTool.execute(
+        { command, timeout: 60 },
+        { ...this.deps.ctx, signal: controller.signal, bashAutoBackgroundOnTimeout: false },
+      );
+      output = result.content;
+      isError = result.isError;
+    } catch (e) {
+      output = (e as Error).message;
+      isError = true;
+    } finally {
+      if (!wasBusy) {
+        this.controller = previousController;
+        this.busy = false;
+        this.activity.setBusy(false);
+        this.syncStatus();
+        this.tui.requestRender();
+      }
     }
     const len = output.length;
     const trimmed = len > 4000 ? output.slice(0, 4000) + '\n…（输出过长已截断）' : output;
@@ -3820,7 +4099,9 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     const injected = `[用户通过 /run 执行的命令]\n$ ${command}\n${trimmed}`;
     this.history.push(stored({ role: 'user', content: injected }, { kind: 'user_verbatim' }));
     this.persist();
-    this.push({ kind: 'note', text: `命令执行完成（${len} 字节输出，已注入对话上下文）` });
+    this.push({ kind: 'note', text: `${isError ? '命令执行失败' : '命令执行完成'}（${len} 字节输出，已注入对话上下文）` });
+    // /run 自己占用了 busy 时负责完整收尾；嵌在既有回合里则由外层回合统一收尾。
+    if (!wasBusy) await this.finishTurn();
   }
 
   /** 预热模型连接：发送最小请求建立 HTTP 连接池。失败静默。 */
@@ -3863,6 +4144,8 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     this.images.clear();
     // 新会话 model 存别名（同 persist 口径），避免真实 id 被启动时的别名反查误判
     this.session = this.deps.store.create(this.deps.ctx.cwd, this.currentAlias ?? this.model);
+    this.deps.ctx.sessionId = this.session.id;
+    this.rebuildPromptHistory();
     // 队列不跨会话：与 fork 同理，排队内容属于上一个会话的现场（已由开头 persist 保住）。
     // 直接赋值不走 updateQueue，避免给新会话日志记一条凭空的「清空」。
     this.queue = [];
@@ -3928,8 +4211,11 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     this.sessionApprovals.clear();
     this.goal.restore(null);
     this.team.deactivate();
+    this.images.clear();
     this.status.setState({ goal: undefined, teamActive: false });
     this.session = forked;
+    this.deps.ctx.sessionId = this.session.id;
+    this.rebuildPromptHistory();
     // 队列不随 fork 走：排队内容是用户对源会话说的话，副本继承会让同一批消息在两个
     // 会话各发一次。源会话的队列已由函数开头那次 persist 保住，这里只清内存。
     // 直接赋值不走 updateQueue——此刻日志已是副本的，落一条 queue.update 等于在副本
@@ -3980,9 +4266,10 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
         .map((x) => x.body),
     );
     for (const task of result.lost) {
-      const m = /^team·([A-Z]\d+)\s/.exec(task.command);
+      const m = /^team·([A-Z]\d+)(?:#(\d+))?\s/.exec(task.command);
       if (m === null) continue;
       const missionId = m[1]!;
+      const attempt = m[2] === undefined ? undefined : Number(m[2]);
       void (async (): Promise<void> => {
         try {
           if (!this.team.active) return;
@@ -3990,7 +4277,9 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
           const state = await store.load();
           const mission = state.missions.find((x) => x.id === missionId);
           if (mission === undefined || mission.status !== 'active') return;
-          await store.setStatus(missionId, 'blocked');
+          if (attempt === undefined && (mission.attempt ?? 0) > 0) return; // 旧版无代次标签，不阻塞新 attempt
+          if (attempt !== undefined) await store.setStatusIfAttempt(missionId, attempt, 'blocked');
+          else await store.setStatus(missionId, 'blocked');
         } catch {
           // 静默跳过：团队档案可能已被删
         }
@@ -4513,9 +4802,12 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     }
     const data = r.session;
     this.persist();
+    this.images.clear();
     this.session = data;
+    this.deps.ctx.sessionId = this.session.id;
     this.history.length = 0;
     this.history.push(...data.messages.map((m) => ({ ...m })));
+    this.rebuildPromptHistory();
     if (r.closedDanglingToolUse) {
       this.push({
         kind: 'note',
@@ -4957,6 +5249,10 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     // 图片占位符 → image content block。没有图片时 content 就是原文本（走旧路径），
     // 转录区显示的是折叠掉占位符的正文，不把 base64 摊到屏幕上。
     const extracted = extractImageContent(text, this.images);
+    if (extracted.staleImageIds.length > 0) {
+      this.push({ kind: 'error', text: t('app.image.stale', { count: extracted.staleImageIds.length }) });
+      return;
+    }
     // 能力拦截：当前模型显式声明不收图（capabilities 含 -image_in）时带图提交直接拦下——
     // 防新图被投影层静默占位、用户误以为模型看到了图。
     // 必须在压栈之前拦：拦下后本轮等于没发生，压了栈就会给 /history 留一个空快照。
@@ -5035,6 +5331,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
       hooks,
       maxDepth: this.deps.config.subagent.maxDepth,
       maxStepsDefault: this.deps.config.subagent.maxSteps,
+      subagentMaxConcurrent: this.deps.config.subagent.maxConcurrent,
       subagentTimeoutMs: this.deps.config.subagent.timeoutS > 0 ? this.deps.config.subagent.timeoutS * 1000 : undefined,
       // 子 agent 的请求级异常落盘：不传则它内部的 retry / error 在 wire 里毫无踪迹，
       // 出问题时只能看到「零 assistant 输出」而无法归因（2026-09-10 water18-0910 实证）。
@@ -5220,6 +5517,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     if (ev.type === 'usage') {
       this.baseTokens = ev.totalTokens;
       if (ev.measuredLength !== undefined) this.measuredLen = ev.measuredLength;
+      if (ev.outputTokens !== undefined) this.activity.addOutputTokens(ev.outputTokens);
       this.status.setState({ usedTokens: this.baseTokens });
       this.tui.requestRender();
       return;
@@ -5240,6 +5538,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
       case 'attempt_start':
         // 本次模型响应的起点：记录转录区块数作为边界。内部标记，无可见内容、不重绘。
         this.attemptStartIndex = this.transcript.size();
+        this.activity.endToolActivity();
         // 回合中落盘：此刻上一批 tool_result 已全部进 history，烧下一次模型请求前存盘
         this.persistProgress();
         break;
@@ -5286,7 +5585,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
         break;
       }
       case 'tool_start': {
-        this.activity.noteToolActivity();
+        this.activity.noteToolActivity(ev.name);
         // 成形卡转正：tool_forming 挂的卡就地填实参数、清 forming 态。
         // id 匹配不上时（OpenAI 首帧缺 id 的 synthetic id）按同名成形卡兜底。
         const reconciled = this.transcript.updateLastWhere(
@@ -5320,7 +5619,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
         break;
       }
       case 'tool_end':
-        this.activity.noteToolActivity();
+        this.activity.endToolActivity();
         this.transcript.updateLastWhere(
           (it) => it.kind === 'tool' && it.id === ev.id,
           (it) => {

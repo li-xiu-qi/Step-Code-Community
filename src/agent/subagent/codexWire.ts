@@ -38,6 +38,7 @@ class JsonRpcLineTransport {
   private readonly pending = new Map<number, PendingRequest>();
   private readonly onNotification: (method: string, params: unknown) => void;
   private readonly onRequest: (method: string, params: unknown) => Promise<unknown>;
+  private readonly onClose?: (error: Error) => void;
   private readonly output: Writable;
   private buffer = '';
 
@@ -46,10 +47,12 @@ class JsonRpcLineTransport {
     output: Writable,
     onNotification: (method: string, params: unknown) => void,
     onRequest: (method: string, params: unknown) => Promise<unknown>,
+    onClose?: (error: Error) => void,
   ) {
     this.output = output;
     this.onNotification = onNotification;
     this.onRequest = onRequest;
+    this.onClose = onClose;
     input.on('data', (chunk: Buffer) => this.onData(chunk));
     input.on('error', () => this.failAll(new Error('codex: input stream error')));
     input.on('end', () => this.failAll(new Error('codex: input stream closed')));
@@ -95,26 +98,46 @@ class JsonRpcLineTransport {
   private failAll(error: Error): void {
     for (const [, p] of this.pending) p.reject(error);
     this.pending.clear();
+    this.onClose?.(error);
   }
 
   /** 发送 JSON-RPC 请求，等待响应。 */
   request(method: string, params: Record<string, unknown>, signal: AbortSignal, timeoutMs = 30_000): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
-      const timer = setTimeout(() => {
+      let settled = false;
+      let timer: NodeJS.Timeout;
+      const onAbort = (): void => { fail(new Error(`codex: request ${method} aborted`)); };
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+      };
+      const succeed = (result: unknown): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         this.pending.delete(id);
-        reject(new Error(`codex: request ${method} timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      this.pending.set(id, {
-        resolve: resolve as (v: unknown) => void,
-        reject: (e: Error) => { clearTimeout(timer); reject(e); },
-      });
-      this.write({ jsonrpc: '2.0', id, method, params });
-      signal.addEventListener('abort', () => {
-        const p = this.pending.get(id);
-        if (p !== undefined) { clearTimeout(timer); this.pending.delete(id); }
-        reject(new Error(`codex: request ${method} aborted`));
-      }, { once: true });
+        resolve(result as Record<string, unknown>);
+      };
+      const fail = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        this.pending.delete(id);
+        reject(error);
+      };
+      timer = setTimeout(() => fail(new Error(`codex: request ${method} timed out after ${timeoutMs}ms`)), timeoutMs);
+      this.pending.set(id, { resolve: succeed, reject: fail });
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      try {
+        this.write({ jsonrpc: '2.0', id, method, params });
+      } catch (error) {
+        fail(error as Error);
+      }
     });
   }
 
@@ -158,6 +181,9 @@ export class CodexAppServerWire {
       output,
       (method, params) => this.onNotification(method, params as Record<string, unknown>),
       (method, params) => this.onServerRequest(method, params as Record<string, unknown>),
+      (error) => {
+        if (this.turnCompleted !== undefined && !this.turnCompleted.resolved) this.turnCompleted.reject(error);
+      },
     );
   }
 
@@ -188,24 +214,28 @@ export class CodexAppServerWire {
     const turn = asObject(asObject(resp, 'turn/start response').turn, 'turn/start turn');
     this.commitTurnId(asString(turn.id, 'turn/start turn id'));
 
-    signal.addEventListener('abort', () => {
+    const onAbort = (): void => {
       if (this.turnCompleted !== undefined && !this.turnCompleted.resolved) {
         this.turnCompleted.reject(new Error('codex: run aborted'));
       }
-    }, { once: true });
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const terminal = asObject(await this.turnCompleted.promise, 'turn/completed');
+      const turnResult = asObject(terminal.turn, 'turn/completed turn');
+      const status = turnResult.status;
 
-    const terminal = asObject(await this.turnCompleted.promise, 'turn/completed');
-    const turnResult = asObject(terminal.turn, 'turn/completed turn');
-    const status = turnResult.status;
-
-    if (status === 'completed') {
-      const text = this.lastFinalAnswer ?? this.lastUnphasedAnswer;
-      if (text === undefined || text.trim().length === 0) throw new Error('codex: turn completed but no final answer');
-      return { text, stopReason: 'completed' };
+      if (status === 'completed') {
+        const text = this.lastFinalAnswer ?? this.lastUnphasedAnswer;
+        if (text === undefined || text.trim().length === 0) throw new Error('codex: turn completed but no final answer');
+        return { text, stopReason: 'completed' };
+      }
+      if (status === 'interrupted') return { text: '', stopReason: 'aborted' };
+      const detail = status === 'failed' && turnResult.error !== undefined ? `: ${JSON.stringify(turnResult.error)}` : '';
+      throw new Error(`codex: turn ended with status ${String(status)}${detail}`);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
     }
-    if (status === 'interrupted') return { text: '', stopReason: 'aborted' };
-    const detail = status === 'failed' && turnResult.error !== undefined ? `: ${JSON.stringify(turnResult.error)}` : '';
-    throw new Error(`codex: turn ended with status ${String(status)}${detail}`);
   }
 
   /** 最佳努力取消远程 turn。 */

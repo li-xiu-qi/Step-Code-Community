@@ -172,7 +172,7 @@ The following two cases do **not** modify the config file:
 
 | Scenario | Reason |
 |------|------|
-| The `step --model <x>` command-line override | A flag expresses "use it temporarily for this run", and letting a one-off override produce persistent consequences would violate flag semantics |
+| The `step-code --model <x>` command-line override | A flag expresses "use it temporarily for this run", and letting a one-off override produce persistent consequences would violate flag semantics |
 | `/resume` restored an older session that used a different model | Resuming returns you to that session's context rather than expressing a preference for future new sessions; glancing at an old session should not silently change the global default |
 
 When several step processes switch models at the same time, the last writer wins. That race only affects "which model the next startup uses" and does not corrupt the config contents.
@@ -238,7 +238,7 @@ The `/provider` command is the interactive management entry point for providers:
 - **`/provider add`**: launches the add wizard, with two paths:
   - **Manual entry**: step through the provider id, protocol type, base_url, API key (or an environment variable reference), the first model alias (model id / display name / window), and a capabilities multi-select.
   - **Catalog import**: pulls the vendor list from the models.dev model catalog (the address defaults to `https://models.dev/api.json` and `--url` can override it with a mirror or a local file). After you pick a vendor, the endpoint, all model aliases, windows, and capabilities are prefilled from the catalog metadata, and only the API key is left to supply. Models in deprecated or alpha status are excluded from the import list.
-- Writes **append** `[providers]` / `[models]` sections at the **end** of config.toml: the file is not re-serialized, and existing content and comments are preserved as-is. A timestamped backup is taken before the write, `step doctor config` runs automatically afterwards, and a failure rolls the change back. After a successful addition, the configuration is refreshed automatically and the model selector is opened directly (preselected to the new provider tab) to set the default model; Esc merely means "do not set a default" and does not undo the provider and model already written to disk.
+- Writes **append** `[providers]` / `[models]` sections at the **end** of config.toml: the file is not re-serialized, and existing content and comments are preserved as-is. A timestamped backup is taken before the write, `step-code doctor config` runs automatically afterwards, and a failure rolls the change back. After a successful addition, the configuration is refreshed automatically and the model selector is opened directly (preselected to the new provider tab) to set the default model; Esc merely means "do not set a default" and does not undo the provider and model already written to disk.
 - Catalog fetching follows the global proxy convention: the `HTTPS_PROXY` environment variable > the top-level `proxy` key > direct connection. When the catalog is unreachable, the wizard suggests checking the network, the proxy settings, or a `--url` mirror.
 
 **Deleting a provider** (D in the panel, with an inline [y/N] confirmation): removal happens at the text level, deleting the whole `[providers.<id>]` section from config.toml along with every `[models.<alias>]` section whose `provider = "<id>"`. If the top-level `model` pointer refers to a deleted alias, it is cleared as well (the next startup falls back to default resolution). The same safety chain as addition applies: timestamped backup before the write → a single write to disk → doctor validation → rollback on failure. Built-in presets cannot be deleted (they are not in config.toml). When you delete the currently active provider, the in-memory provider instance stays usable for this session and expires after a restart or a switch; run `/reload` after deleting to apply the configuration fully.
@@ -456,7 +456,7 @@ Once `[search]` is configured, changes take effect immediately (`/reload` hot-re
 
 #### Multi-provider routing (content search)
 
-`web_search` is not a single endpoint: it walks a provider chain, falling back on failure and cooling down providers that fail repeatedly (cooldown state lives in `~/.step-code/search-health.json`). **An expired Step Plan no longer takes search down entirely** — independent key-based services sit behind it in the chain. Five key-based providers are available (HTML-scraping providers were removed: high reverse-engineering cost and unstable anti-bot behavior): `stepfun` (StepFun official, Step Plan channel, uses the three-level endpoint resolution above), `kimi` (Kimi Plan channel, same shape as Kimi Code's WebSearch; key from `[search.kimi]` or `KIMI_API_KEY`, isolated from the channel table), `tavily` (free tier 1000 credits/month), `anysearch` (aggregated search with a quota independent of StepFun), `doubao` (Volcengine Doubao Search, 500 free queries/month/account, 1 QPS default, results carry authority-level labels; pinned to the end of the chain to protect the small quota).
+`web_search` is not a single endpoint: it walks providers and credentials in order, falls back on failure, and cools down each `provider@scope` independently (state lives in `~/.step-code/search-health-v2.json`). **An expired Step Plan no longer takes search down entirely** — independent key-based services sit behind it in the chain. Five key-based providers are available (HTML-scraping providers were removed: high reverse-engineering cost and unstable anti-bot behavior): `stepfun` (StepFun official, Step Plan channel, uses the three-level endpoint resolution above), `kimi` (supports both Kimi Plan and Open Platform Basic search; key from `[search.kimi]` or `KIMI_API_KEY`, isolated from the channel table), `tavily` (free tier 1000 credits/month), `anysearch` (aggregated search with a quota independent of StepFun), `doubao` (Volcengine Doubao Search, 500 free queries/month/account, 1 QPS default, results carry authority-level labels; pinned to the end of the chain to protect the small quota).
 
 Default chain: `stepfun → kimi → tavily → anysearch → doubao` (providers without a configured key are skipped silently, not counted as failures).
 
@@ -471,21 +471,36 @@ disabled_providers = ["stepfun"]
 [search.kimi]
 # explicit key (isolated from the channel table; no auto-borrow); or KIMI_API_KEY env var
 key = "sk-kimi-xxxxxxxx"
+# Use this URL for Open Platform Basic search; omit it for Coding Plan search
+url = "https://api.moonshot.cn/v1/tools"
 
 [search.tavily]
 key = "tvly-xxxxxxxx"        # or TAVILY_API_KEY
 
 [search.anysearch]
-key = "as_xxxxxxxx"          # or ANYSEARCH_API_KEY
+key = "as_primary"           # primary key; or ANYSEARCH_API_KEY
+keys = ["as_backup_1", "as_backup_2"]  # optional backups, tried in order after the primary
 
 [search.doubao]
 key = "xxxxxxxx"             # or DOUBAO_SEARCH_API_KEY; 500 free queries/month
 
 [search.stepfun]
 enabled = false              # same as listing it in disabled_providers
+
+# StepFun standard API and Step Plan as independent channels
+[search.stepfun-api]
+url = "https://api.stepfun.com/v1"
+
+[search.stepfun-plan]
+enabled = false              # config only, no requests; remove after renewing the subscription
+url = "https://api.stepfun.com/step_plan/v1"
 ```
 
-Fallback behavior: each provider gets an independent 12s timeout; quota/subscription failures (401/403/429, expired plan) cool down for 6 hours, HTTP/parse failures 1 hour, network failures 5 minutes; if every provider fails the tool returns an aggregate error listing each provider's reason. Results carry a `[via <provider>]` marker, and a fallback hit notes how many providers were skipped. Image search (`web_image_search`) has its own three-level fallback: stepfun → doubao (SearchType=image, sharing the 500 queries/month content quota) → tavily (include_images, sharing the 1000 credits/month content quota); the latter two reuse the matching [search.<name>] keys automatically. The chain can be overridden with `image_providers = ["doubao", "stepfun"]` (order = priority) and pruned with `image_disabled_providers = ["tavily"]`; `[search.<name>] enabled = false` applies to both chains.
+StepFun dual channels: `stepfun-api` and `stepfun-plan` have independent endpoints, credential scopes, and health records. Put `stepfun-plan` before `stepfun-api` to prefer subscription quota and fall back to the standard API. Only the first successful channel returns results, and the actual channel is reported. Legacy `stepfun` keeps the single-channel `[search.web]` behavior and does not require migration. Image search does not use `stepfun-api` and keeps the independent fallback chain described below.
+
+Multiple keys: `kimi` / `tavily` / `anysearch` / `doubao` accept `key + keys`. The singular `key` is tried first, followed by `keys` in order, with duplicates removed. Environment variables are used only when neither field is configured. Each key has its own health scope, so one key's quota or authentication failure does not cool down sibling keys on the same provider. StepFun uses its dedicated endpoint resolution and is not part of this multi-key configuration.
+
+Fallback behavior: each attempt gets an independent 12s timeout. Transient `429` responses cool down for 60 seconds by default and honor `Retry-After`; explicit quota exhaustion, authentication/subscription failures, and runtime config errors cool down for 6 hours; 5xx and network failures cool down for 5 minutes; other HTTP/parse failures cool down for 1 hour after two failures. Cooldown errors retain the latest failure summary, and Step Plan and the standard API do not share health state. If every provider fails, the tool returns an aggregate error. Results carry a `[via <provider>]` marker, and a fallback hit notes how many providers were skipped. Image search (`web_image_search`) has its own three-level fallback: stepfun → doubao (SearchType=image, sharing the 500 queries/month content quota) → tavily (include_images, sharing the 1000 credits/month content quota); the latter two reuse the matching [search.<name>] keys automatically. The chain can be overridden with `image_providers = ["doubao", "stepfun"]` (order = priority) and pruned with `image_disabled_providers = ["tavily"]`; `[search.<name>] enabled = false` applies to both chains.
 
 ### `[tools.web]`: web result cache
 
@@ -594,13 +609,13 @@ What lives under `~/.step-code/`:
 | `input-history/` | Input history, isolated per working directory |
 | `debug-<session id>-<timestamp>.zip` | The debug bundle exported by `/export-debug-zip` (redacted session, configuration, logs, and environment metadata) |
 
-## Validation: `step doctor config`
+## Validation: `step-code doctor config`
 
 The diagnostic exit for a broken configuration. It runs headless, never enters the TUI, and changes no files:
 
 ```bash
-step doctor config              # validate ~/.step-code/config.toml
-step doctor config ./my.toml    # validate a given path
+step-code doctor config              # validate ~/.step-code/config.toml
+step-code doctor config ./my.toml    # validate a given path
 ```
 
 `path` defaults to `~/.step-code/config.toml`. It runs **before** `loadConfig`, so the validator itself still works when the configuration is broken badly enough to prevent the process from starting. There are only two exit codes: **0** means parsing and validation passed (warnings still exit 0), and **1** means failure.
@@ -622,20 +637,20 @@ Three warning classes (still exit code 0, listed one per line after the `ok:` li
 | A `[providers.<id>]` `type` is missing or invalid | That provider is ignored entirely |
 | A `[[hooks]]` entry has a missing or invalid `event` | That hook is ignored |
 
-**Only doctor can find a misspelled top-level key**: `loadConfig` silently ignores any top-level key it does not recognize, so typing `permission_mode` as `permision_mode` neither errors nor takes effect, and the configuration looks written yet does nothing. One run of `step doctor config` exposes this class of problem.
+**Only doctor can find a misspelled top-level key**: `loadConfig` silently ignores any top-level key it does not recognize, so typing `permission_mode` as `permision_mode` neither errors nor takes effect, and the configuration looks written yet does nothing. One run of `step-code doctor config` exposes this class of problem.
 
 ## Startup self-check
 
-`step` automatically validates `~/.step-code/config.toml` on startup — **you do not need to run `step doctor config` yourself**. A clean configuration produces zero output; problems are split by severity:
+`step` automatically validates `~/.step-code/config.toml` on startup — **you do not need to run `step-code doctor config` yourself**. A clean configuration produces zero output; problems are split by severity:
 
 | Level | Covers | Behavior |
 |------|------|------|
-| **Fatal** | TOML syntax error, top level is not a table | Reports the error and exits with code 1, with a repair hint (`step doctor config` to validate, or `STEP_CODE_IGNORE_BAD_CONFIG=1` to ignore the bad file and start with defaults) |
+| **Fatal** | TOML syntax error, top level is not a table | Reports the error and exits with code 1, with a repair hint (`step-code doctor config` to validate, or `STEP_CODE_IGNORE_BAD_CONFIG=1` to ignore the bad file and start with defaults) |
 | **Warning** | Unknown top-level key, invalid `[providers.<id>]` `type`, alias referencing an unavailable channel, invalid `[[hooks]]` entry | Warns without blocking startup |
 
 **Why the escape hatch is mandatory**: the configuration file lives in the home directory, and users routinely use step-code itself to modify it (the built-in `update-config` skill does exactly that). If a syntax error always caused an exit, you would deadlock: cannot start → cannot use step-code to fix step-code's configuration. With `STEP_CODE_IGNORE_BAD_CONFIG=1` the entire file is ignored, but the interface keeps telling you so (silently running on defaults is exactly what this feature eliminates).
 
-**Alias reference checks** cover three failure modes (shared by `step doctor config` and the startup self-check):
+**Alias reference checks** cover three failure modes (shared by `step-code doctor config` and the startup self-check):
 
 | Mode | Example | Consequence |
 |------|------|------|

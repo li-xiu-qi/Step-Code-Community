@@ -8,12 +8,15 @@
  * 支持的方法（client → server）：
  * - initialize: 版本协商 + agentInfo / agentCapabilities
  * - authenticate: 占位（step-code 不做 ACP 层鉴权，直接 resolve）
- * - session/new: 创建 agent 会话
+ * - session/new: 创建 agent 会话（接受 mcpServers，见下方 MCP 边界）
  * - session/prompt: 发送任务，跑一轮 agent，流式 session/update 回传
  * - session/cancel（notification）: 取消当前 turn
  * - session/close: 关闭内存中的活动会话
  * - session/list: 列出本工作目录可恢复的持久化会话（需注入 SessionStore）
- * - session/resume: 从持久化恢复一个历史会话（需注入 SessionStore）
+ * - session/resume: 从持久化恢复一个历史会话，不回放历史（需注入 SessionStore）
+ * - session/load: 从持久化恢复会话，并把历史文本回放入 session/update（需注入 SessionStore）
+ * - session/delete: 永久删除持久化会话（需注入 SessionStore）
+ * - session/fork: 从源会话分叉出可 resume 的新会话（需注入 SessionStore）
  * - session/set_config_option: 会话级切换模型（需注入 SessionStore）
  *
  * server → client：
@@ -25,13 +28,12 @@
  * 客户端报错/断开一律降级为拒绝，绝不从未知响应推断持久授权。
  *
  * 已知边界（诚实声明，不声明对应 capability）：
- * - fs/read_text_file / fs/write_text_file：协议无专门 diff 字段，文件改动经
- *   tool_call 的 content 回传给编辑器渲染，step-code 不单独实现这两个方法。
- * - 会话级 mcpServers 动态挂载：ACP 允许在 session/new 传 mcpServers，但 step-code
- *   的 MCP 走 ~/.step-code/mcp.json / 插件统一管理、在进程启动时装配（ACP 模式经
- *   composeAcpRuntime 注入），不支持向运行中的 agent 会话热挂外部 MCP。传入的
- *   mcpServers 当前不生效（不静默假装）；需要额外工具用 mcp.json/插件配置。
- *   mcpCapabilities 因此保持空。
+ * - fs/read_text_file / fs/write_text_file：未实现。文件改动经 tool_call 的 content
+ *   回传给编辑器渲染，step-code 不单独实现这两个方法。
+ * - terminal/* 与 elicitation/*：未实现。shell 与 ask-user 仍走 step-code 本地工具路径。
+ * - MCP：session/new 的 mcpServers 支持 stdio/http/sse，按会话前缀连接，session/close
+ *   或进程退出时断开；不支持会话创建后热挂新 server，也不支持 type:'acp' 等不稳定
+ *   transport（丢弃并写 stderr）。ACP 模式不并入插件贡献的 MCP，只读 ~/.step-code/mcp.json。
  */
 
 import type { Readable, Writable } from 'node:stream';
@@ -42,7 +44,12 @@ import { stored, type StoredMessage } from '../agent/message.js';
 import type { LoopHooks, ToolCallRequest, Authorization } from '../agent/hooks.js';
 import { isReadOnly } from '../agent/permission/mode.js';
 import type { SessionStore } from '../session/store.js';
+import type { ResumeResult } from '../session/store.js';
 import type { AcpRuntime } from './compose.js';
+import { acpMcpServersToConfigs, acpPromptToModelContent } from './convert.js';
+import type { ToolSearchRegistry } from '../tools/toolSearch.js';
+import type { WireEvent } from '../agent/wirelog.js';
+import type { McpToolInfo } from '../mcp/manager.js';
 
 // ─── JSON-RPC 传输（newline-delimited，server 端） ─────────────────────────
 
@@ -153,6 +160,13 @@ class JsonRpcServer {
 
 // ─── Session 管理 ───────────────────────────────────────────────────────────
 
+interface SessionMcpState {
+  /** 已连接的会话级 MCP server 名（带会话前缀，避免跨会话重名）。 */
+  serverNames: string[];
+  /** 这些 server 暴露的工具名（mcp__server__tool）。 */
+  toolNames: string[];
+}
+
 interface AcpSession {
   id: string;
   cwd: string;
@@ -162,6 +176,10 @@ interface AcpSession {
   model?: string;
   /** 已发出 in_progress 通知的工具调用 id（保证 tool_call 先于权限请求到达）。 */
   announcedTools: Set<string>;
+  /** 会话级 MCP 连接（session/new 的 mcpServers）；关闭会话时同步清理。 */
+  mcp?: SessionMcpState;
+  /** 会话级 tool_search 视图：启动 MCP + 本会话 MCP，避免看到别的会话动态挂的工具。 */
+  toolSearch?: ToolSearchRegistry;
 }
 
 // ─── ACP Server 主逻辑 ──────────────────────────────────────────────────────
@@ -173,8 +191,9 @@ export interface AcpServerOptions {
   model?: string;
   providerName?: string;
   /**
-   * 会话持久化。注入后 session/list、session/resume、session/set_config_option 的能力开启，
-   * initialize 会声明 sessionCapabilities.list/resume；不注入（如测试）则这些方法报 unsupported。
+   * 会话持久化。注入后 session/list、session/resume、session/load、session/delete、
+   * session/fork、session/set_config_option 的能力开启，initialize 会声明对应
+   * sessionCapabilities；不注入（如测试）则这些方法报 unsupported。
    */
   store?: SessionStore;
   /**
@@ -209,19 +228,25 @@ export async function startAcpServer(
     async (method, params) => {
       switch (method) {
         case 'initialize':
-          return handleInitialize(params, hasStore);
+          return handleInitialize(params, hasStore, opts.runtime !== undefined);
         case 'authenticate':
           return {};
         case 'session/new':
-          return handleSessionNew(params, sessions);
+          return await handleSessionNew(params, sessions, opts);
         case 'session/prompt':
           return await handleSessionPrompt(params, sessions, server, opts);
         case 'session/close':
-          return handleSessionClose(params, sessions);
+          return await handleSessionClose(params, sessions, opts);
         case 'session/list':
           return handleSessionList(params, opts);
         case 'session/resume':
           return handleSessionResume(params, sessions, opts);
+        case 'session/load':
+          return handleSessionLoad(params, sessions, opts, server);
+        case 'session/delete':
+          return await handleSessionDelete(params, sessions, opts);
+        case 'session/fork':
+          return await handleSessionFork(params, sessions, opts);
         case 'session/set_config_option':
           return handleSetConfigOption(params, sessions);
         default:
@@ -250,64 +275,224 @@ export async function startAcpServer(
         session.controller?.abort();
       }
       // MCP server 是本进程拉起的 stdio 子进程：先断开连接（kill 子进程）再 resolve，
-      // 否则进程退出时子进程成孤儿。
-      void (opts.runtime?.close() ?? Promise.resolve()).finally(() => resolve());
+      // 否则进程退出时子进程成孤儿。会话级 MCP 也要先于进程级 runtime 关闭。
+      void (async () => {
+        for (const [, session] of sessions) {
+          await closeSessionMcp(opts.runtime, session.mcp);
+        }
+        await (opts.runtime?.close() ?? Promise.resolve());
+      })().finally(() => resolve());
     });
   });
 }
 
 // ─── 方法处理器 ─────────────────────────────────────────────────────────────
 
-function handleInitialize(_params: Record<string, unknown>, hasStore: boolean): Record<string, unknown> {
+function handleInitialize(
+  params: Record<string, unknown>,
+  hasStore: boolean,
+  hasRuntime: boolean,
+): Record<string, unknown> {
+  // 版本协商：当前只实现 v1。客户端报更高版本时回落到 1（不假装支持未来 major）。
+  const clientVersion = typeof params.protocolVersion === 'number' ? params.protocolVersion : ACP_PROTOCOL_VERSION;
+  if (clientVersion !== ACP_PROTOCOL_VERSION) {
+    process.stderr.write(`[acp] client requested protocol v${clientVersion}, falling back to v${ACP_PROTOCOL_VERSION}\n`);
+  }
+
   const sessionCapabilities: Record<string, unknown> = { close: {} };
   if (hasStore) {
     sessionCapabilities.list = {};
     sessionCapabilities.resume = {};
+    sessionCapabilities.delete = {};
+    sessionCapabilities.fork = {};
   }
+
   return {
     protocolVersion: ACP_PROTOCOL_VERSION,
     agentInfo: { name: AGENT_NAME, title: 'Step Code', version: AGENT_VERSION },
     agentCapabilities: {
+      loadSession: hasStore,
       // step-code 的 MCP 走 config/插件统一管理，不支持会话级热挂（见文件头边界说明）。
-      mcpCapabilities: {},
+      mcpCapabilities: hasRuntime ? { http: true, sse: true } : {},
       // 图片输入：模型多为多模态；实际可用性取决于当前 provider/model 是否支持视觉。
-      promptCapabilities: { image: true, audio: false, embeddedContext: false },
+      promptCapabilities: { image: true, audio: false, embeddedContext: true },
       sessionCapabilities,
     },
     authMethods: [],
   };
 }
 
-function handleSessionNew(
-  params: Record<string, unknown>,
-  sessions: Map<string, AcpSession>,
-): Record<string, unknown> {
-  const cwd = typeof params.cwd === 'string' && params.cwd.length > 0 ? params.cwd : process.cwd();
-  const sessionId = randomUUID();
-  sessions.set(sessionId, { id: sessionId, cwd, messages: [], controller: null, announcedTools: new Set() });
-  process.stderr.write(`[acp] session/new: ${sessionId} (cwd=${cwd})\n`);
-  // model 配置选项：让编辑器能切换会话模型（值为模型 id 或 [provider, model]）。
+/** model 配置选项：让编辑器能切换会话模型（值为模型 id 或 [provider, model]）。 */
+function modelConfigOptions(): Array<Record<string, unknown>> {
+  return [{ id: 'model', kind: 'select', label: 'Model', options: [] }];
+}
+
+/** 注册一个 MCP 工具到全局动态工具表（tool_search 命中后即可执行）。 */
+async function registerMcpTool(manager: AcpRuntime['manager'], tool: McpToolInfo): Promise<void> {
+  const { registerDynamicTool } = await import('../tools/index.js');
+  const { mcpInputSchemaToZod } = await import('../mcp/manager.js');
+  registerDynamicTool({
+    name: tool.qualifiedName,
+    description: tool.description,
+    schema: mcpInputSchemaToZod(tool.inputSchema),
+    execute: async (input) => {
+      const r = await manager.callTool(tool.qualifiedName, input as Record<string, unknown>);
+      return { content: r.content, isError: r.isError, images: r.images };
+    },
+  });
+}
+
+/**
+ * 连接 ACP `session/new` 传入的 mcpServers。server 名带会话前缀，避免跨会话重名；
+ * 失败不抛出（连接状态由 McpManager 自己记录），只把丢弃/失败写到 stderr。
+ */
+async function connectSessionMcp(
+  runtime: AcpRuntime | undefined,
+  sessionId: string,
+  servers: unknown,
+): Promise<SessionMcpState> {
+  const state: SessionMcpState = { serverNames: [], toolNames: [] };
+  if (runtime === undefined) return state;
+
+  const { configs, dropped } = acpMcpServersToConfigs(servers);
+  for (const d of dropped) {
+    process.stderr.write(`[acp] dropping unsupported MCP server: ${d.name || '(unnamed)'} (${d.type})\n`);
+  }
+
+  for (const [name, config] of Object.entries(configs)) {
+    const scoped = `acp-${sessionId}-${name}`;
+    const ok = await runtime.manager.connect(scoped, config);
+    if (!ok) continue;
+    state.serverNames.push(scoped);
+    for (const tool of runtime.manager.toolsOf(scoped)) {
+      await registerMcpTool(runtime.manager, tool);
+      state.toolNames.push(tool.qualifiedName);
+    }
+  }
+  return state;
+}
+
+/** 关闭会话级 MCP：先注销动态工具，再断开 server。 */
+async function closeSessionMcp(
+  runtime: AcpRuntime | undefined,
+  state: SessionMcpState | undefined,
+): Promise<void> {
+  if (runtime === undefined || state === undefined) return;
+  const { unregisterDynamicTool } = await import('../tools/index.js');
+  for (const serverName of state.serverNames) {
+    for (const tool of runtime.manager.toolsOf(serverName)) {
+      unregisterDynamicTool(tool.qualifiedName);
+    }
+    await runtime.manager.closeServer(serverName);
+  }
+  state.serverNames = [];
+  state.toolNames = [];
+}
+
+/** 会话级 tool_search 视图：启动 MCP + 本会话 MCP，避免看到别的会话动态挂的工具。 */
+function buildSessionToolSearch(
+  runtime: AcpRuntime | undefined,
+  mcp: SessionMcpState | undefined,
+): ToolSearchRegistry | undefined {
+  if (runtime === undefined) return undefined;
+  const deferred = [...runtime.toolSearch.deferred];
+  for (const name of mcp?.toolNames ?? []) {
+    const found = runtime.manager.find(name);
+    if (found !== undefined) {
+      deferred.push({
+        name: found.info.qualifiedName,
+        description: found.info.description,
+        inputSchema: found.info.inputSchema,
+      });
+    }
+  }
   return {
-    sessionId,
-    configOptions: [
-      {
-        id: 'model',
-        kind: 'select',
-        label: 'Model',
-        options: [],
-      },
-    ],
+    deferred,
+    load: (names) => runtime.toolSearch.load(names),
   };
 }
 
-function handleSessionClose(
+/** 把 resume 产物激活为内存会话（不写盘、不回放历史）。 */
+function activateSession(
+  resumed: ResumeResult,
+  sessions: Map<string, AcpSession>,
+  runtime: AcpRuntime | undefined,
+): AcpSession {
+  const session: AcpSession = {
+    id: resumed.session.id,
+    cwd: resumed.session.cwd,
+    messages: resumed.session.messages,
+    controller: null,
+    model: resumed.session.model,
+    announcedTools: new Set(),
+    mcp: { serverNames: [], toolNames: [] },
+    toolSearch: buildSessionToolSearch(runtime, undefined),
+  };
+  sessions.set(session.id, session);
+  return session;
+}
+
+/** session/load 的历史回放：只回放 user/assistant 文本，工具调用走 tool_call 事件不重放。 */
+function replayHistory(server: JsonRpcServer, session: AcpSession): void {
+  for (const m of session.messages) {
+    if (m.message.role !== 'user' && m.message.role !== 'assistant') continue;
+    const content = m.message.content;
+    if (typeof content === 'string') {
+      if (content.length > 0) {
+        server.notify('session/update', {
+          sessionId: session.id,
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: content },
+        });
+      }
+      continue;
+    }
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (typeof block === 'object' && block !== null && block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+          server.notify('session/update', {
+            sessionId: session.id,
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: block.text },
+          });
+        }
+      }
+    }
+  }
+}
+
+async function handleSessionNew(
   params: Record<string, unknown>,
   sessions: Map<string, AcpSession>,
-): Record<string, unknown> {
+  opts: AcpServerOptions,
+): Promise<Record<string, unknown>> {
+  const cwd = typeof params.cwd === 'string' && params.cwd.length > 0 ? params.cwd : process.cwd();
+  const sessionId = randomUUID();
+  const mcp = await connectSessionMcp(opts.runtime, sessionId, params.mcpServers);
+  const session: AcpSession = {
+    id: sessionId,
+    cwd,
+    messages: [],
+    controller: null,
+    announcedTools: new Set(),
+    mcp,
+    toolSearch: buildSessionToolSearch(opts.runtime, mcp),
+  };
+  sessions.set(sessionId, session);
+  process.stderr.write(`[acp] session/new: ${sessionId} (cwd=${cwd}, mcpServers=${mcp.serverNames.length})\n`);
+  return { sessionId, configOptions: modelConfigOptions() };
+}
+
+async function handleSessionClose(
+  params: Record<string, unknown>,
+  sessions: Map<string, AcpSession>,
+  opts: AcpServerOptions,
+): Promise<Record<string, unknown>> {
   const sessionId = String(params.sessionId ?? '');
   const session = sessions.get(sessionId);
   if (session !== undefined) {
     session.controller?.abort();
+    await closeSessionMcp(opts.runtime, session.mcp);
     sessions.delete(sessionId);
   }
   return {};
@@ -346,16 +531,95 @@ function handleSessionResume(
   const resumed = opts.store.resume(cwd, sessionId);
   if (resumed === null) throw new Error(`ACP: no such session '${sessionId}' in cwd '${cwd}'`);
   // resume() 已重放尾段、闭合悬空 tool_use；载入为活动会话，模型沿用会话持久值。
-  sessions.set(sessionId, {
-    id: sessionId,
-    cwd: resumed.session.cwd,
-    messages: resumed.session.messages,
-    controller: null,
-    model: resumed.session.model,
-    announcedTools: new Set(),
-  });
+  activateSession(resumed, sessions, opts.runtime);
   process.stderr.write(`[acp] session/resume: ${sessionId} (${resumed.session.messages.length} messages)\n`);
-  return { sessionId, configOptions: [{ id: 'model', kind: 'select', label: 'Model', options: [] }] };
+  return { sessionId, configOptions: modelConfigOptions() };
+}
+
+/** session/load：恢复磁盘会话，并在响应前把历史文本以 session/update 回放给客户端。 */
+function handleSessionLoad(
+  params: Record<string, unknown>,
+  sessions: Map<string, AcpSession>,
+  opts: AcpServerOptions,
+  server: JsonRpcServer,
+): Record<string, unknown> {
+  if (opts.store === undefined) throw new Error('ACP: session/load not supported (no persistence store)');
+  const sessionId = String(params.sessionId ?? '');
+  const cwd = typeof params.cwd === 'string' && params.cwd.length > 0 ? params.cwd : opts.cwd;
+  const resumed = opts.store.resume(cwd, sessionId);
+  if (resumed === null) throw new Error(`ACP: no such session '${sessionId}' in cwd '${cwd}'`);
+  const session = activateSession(resumed, sessions, opts.runtime);
+  replayHistory(server, session);
+  process.stderr.write(`[acp] session/load: ${sessionId} (${session.messages.length} messages)\n`);
+  return { sessionId, configOptions: modelConfigOptions() };
+}
+
+/** session/delete：永久删除持久化会话；若会话在内存活动中止之并清理会话级 MCP。 */
+async function handleSessionDelete(
+  params: Record<string, unknown>,
+  sessions: Map<string, AcpSession>,
+  opts: AcpServerOptions,
+): Promise<Record<string, unknown>> {
+  if (opts.store === undefined) throw new Error('ACP: session/delete not supported (no persistence store)');
+  const sessionId = String(params.sessionId ?? '');
+  const cwd = typeof params.cwd === 'string' && params.cwd.length > 0 ? params.cwd : opts.cwd;
+  const active = sessions.get(sessionId);
+  // 先中止进行中的 turn，再删持久化；删成功才清理内存会话，避免删失败却把活动会话从内存里抹掉。
+  active?.controller?.abort();
+  if (!opts.store.delete(cwd, sessionId)) {
+    throw new Error(`ACP: no such session '${sessionId}' in cwd '${cwd}'`);
+  }
+  if (active !== undefined) {
+    await closeSessionMcp(opts.runtime, active.mcp);
+    sessions.delete(sessionId);
+  }
+  return {};
+}
+
+/**
+ * session/fork：从源会话分叉。复制消息与事件日志，保证分叉会话可被 resume
+ * （快照 + wire 检查点齐全）；忽略请求带的 mcpServers/additionalDirectories。
+ */
+async function handleSessionFork(
+  params: Record<string, unknown>,
+  sessions: Map<string, AcpSession>,
+  opts: AcpServerOptions,
+): Promise<Record<string, unknown>> {
+  if (opts.store === undefined) throw new Error('ACP: session/fork not supported (no persistence store)');
+  const sourceId = String(params.sessionId ?? '');
+  const cwd = typeof params.cwd === 'string' && params.cwd.length > 0 ? params.cwd : opts.cwd;
+  const resumed = opts.store.resume(cwd, sourceId);
+  if (resumed === null) throw new Error(`ACP: no such session '${sourceId}' in cwd '${cwd}'`);
+
+  const forked = opts.store.create(resumed.session.cwd, resumed.session.model, resumed.session.mode);
+  forked.messages = [...resumed.session.messages];
+  forked.forkedFrom = sourceId;
+  forked.title = resumed.session.title;
+  forked.preview = resumed.session.preview;
+  forked.planMode = resumed.session.planMode;
+  forked.thinkOverride = resumed.session.thinkOverride;
+
+  // 事件日志是 resume 的事实源：复制源事件（去掉 metadata，appendWire 会为新会话补元数据）。
+  // 源没有事件日志时（极端旧快照）退化为把消息补成 context.append_message，避免分叉后 resume 变空会话。
+  const sourceEvents = opts.store.loadWire(cwd, sourceId).filter((e) => e.type !== 'metadata');
+  const events: WireEvent[] = sourceEvents.length > 0
+    ? sourceEvents
+    : forked.messages.map((m) => ({ type: 'context.append_message', ts: new Date().toISOString(), message: m }));
+  if (events.length > 0) opts.store.appendWire(cwd, forked.id, events);
+  opts.store.save(forked);
+
+  sessions.set(forked.id, {
+    id: forked.id,
+    cwd: forked.cwd,
+    messages: forked.messages,
+    controller: null,
+    model: forked.model,
+    announcedTools: new Set(),
+    mcp: { serverNames: [], toolNames: [] },
+    toolSearch: buildSessionToolSearch(opts.runtime, undefined),
+  });
+  process.stderr.write(`[acp] session/fork: ${sourceId} -> ${forked.id}\n`);
+  return { sessionId: forked.id, configOptions: modelConfigOptions() };
 }
 
 function handleSetConfigOption(
@@ -399,25 +663,12 @@ async function handleSessionPrompt(
   if (session === undefined) throw new Error(`ACP: unknown session '${sessionId}'`);
   if (session.controller !== null) throw new Error(`ACP: session '${sessionId}' already has an in-flight prompt`);
 
-  // 提取 prompt：text 累积为正文，image block 转成 Anthropic 风格 base64 图片块（多模态）。
+  // 提取 prompt：text 累积为正文，image 转 Anthropic base64 图片块，resource/resource_link
+  // 降级为嵌入文本（embeddedContext）。丢弃的块写 stderr，不静默当成文本。
   const promptBlocks = Array.isArray(params.prompt) ? params.prompt : [];
-  let promptText = '';
-  const imageBlocks: any[] = [];
-  for (const block of promptBlocks) {
-    if (typeof block !== 'object' || block === null) continue;
-    const b = block as Record<string, unknown>;
-    if (b.type === 'text') {
-      promptText += String(b.text ?? '');
-    } else if (b.type === 'image') {
-      // ACP image：{ type:'image', data: <base64>, mimeType? }（resource_link/url 形态暂不支持）。
-      if (typeof b.data === 'string') {
-        imageBlocks.push({
-          type: 'image',
-          source: { type: 'base64', media_type: typeof b.mimeType === 'string' ? b.mimeType : 'image/png', data: b.data },
-        });
-      }
-    }
-  }
+  const { text: promptText, images: imageBlocks } = acpPromptToModelContent(promptBlocks, (message, details) => {
+    process.stderr.write(`[acp] ${message}${details === undefined ? '' : ` ${JSON.stringify(details)}`}\n`);
+  });
   if (promptText.trim().length === 0 && imageBlocks.length === 0) {
     throw new Error('ACP: prompt must contain at least one text or image block');
   }
@@ -443,16 +694,22 @@ async function handleSessionPrompt(
   // （mcp__server__tool），否则下一轮过滤会把它移出可见清单。未配置时行为不变。
   const enabledTools = opts.config.enabledTools;
   const whitelist = enabledTools !== undefined && enabledTools.length > 0 ? enabledTools : null;
-  const toolNames = whitelist !== null ? allToolNames().filter((n) => whitelist.includes(n)) : allToolNames();
+  // 动态 MCP 工具按会话过滤：只放行启动装配 + 本会话接入的工具，避免看到/调用别的会话
+  // 动态挂的 MCP。未配置白名单时这条过滤是唯一防线；配了白名单时名单优先。
+  const startupToolNames = new Set(opts.runtime?.startupToolNames ?? []);
+  const sessionToolNames = new Set(session.mcp?.toolNames ?? []);
+  const visibleTools = allToolNames().filter((n) => !n.startsWith('mcp__') || startupToolNames.has(n) || sessionToolNames.has(n));
+  const toolNames = whitelist !== null ? visibleTools.filter((n) => whitelist.includes(n)) : visibleTools;
   if (whitelist !== null) {
     // 白名单显式列了 MCP 工具名，但 MCP 工具走 deferred：tool_search 命中前不在
     // allToolNames() 里，会被上面的过滤丢掉，而 runTurn 的 allowedSet 由本名单生成，
     // 于是模型加载后调用仍被拒（「当前 agent 不可用」）。把名单里尚未注册的名字补进
     // 可见集：模型经 tool_search 加载后即可调用；未经加载就调用则走 executeTool 的
-    // UNKNOWN_TOOL 正常错误路径，由模型自行重试。
+    // UNKNOWN_TOOL 正常错误路径，由模型自行重试。非 MCP 工具名一律按名单补入。
     const listed = new Set(toolNames);
     for (const n of whitelist) {
-      if (!listed.has(n)) toolNames.push(n);
+      if (listed.has(n)) continue;
+      if (!n.startsWith('mcp__') || startupToolNames.has(n) || sessionToolNames.has(n)) toolNames.push(n);
     }
   }
 
@@ -493,13 +750,14 @@ async function handleSessionPrompt(
       system,
       ctx: {
         cwd: session.cwd,
+        sessionId: session.id,
         apiKey: opts.config.apiKey,
         baseUrl: opts.config.baseUrl,
         signal: controller.signal,
         depth: 0,
         capabilities: opts.config.capabilities,
         skills: opts.runtime?.skills,
-        toolSearch: opts.runtime?.toolSearch,
+        toolSearch: session.toolSearch ?? opts.runtime?.toolSearch,
       },
       messages: session.messages,
       signal: controller.signal,
