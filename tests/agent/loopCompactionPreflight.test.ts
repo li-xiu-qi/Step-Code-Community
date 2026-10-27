@@ -376,3 +376,188 @@ describe('预检判据的口径', () => {
     expect(messages.some((m) => m.origin.kind === 'compaction_summary')).toBe(true);
   });
 });
+
+/**
+ * 回归测试：压缩饱和判据的口径（2026-10-28）。
+ *
+ * 修复前的缺陷：压缩成功后的饱和判定用裸字符估算（estimatedUsedWithFramework），
+ * 而该估算与真实 token 之间有系统性偏差、且方向随内容成分变化——低估的实测见上文
+ * 「预检判据的口径」（185.8k vs 380.9k），高估见于图片场景（每张按 1500 token
+ * 常数计，缩略图真实视觉 token 远低于此）。两个方向都出事：
+ *   低估 → 压完仍判「没超线」，下一轮预检又压一次，每回合白烧一次摘要请求；
+ *   高估 → 误置 compactionSaturated，而它一置就是整个 run，自动压缩从此缺席，
+ *         上下文一路涨到 API 报 overflow 才被动补救（实测峰值 760,320 /
+ *         配置上限 300,000，2.5 倍）。
+ * 修法：估算只借「比例」（estAfter / estBefore），绝对值锚在压缩前的真实 usage 上。
+ *
+ * 下面三条用例把「估算口径」与「折算口径」的差异隔离出来：同一段历史，只改
+ * initialUsage（真实锚点）与阈值，观察饱和判定走哪边。
+ */
+describe('压缩饱和判据的口径', () => {
+  /** 触发线 = 2000 × 0.85 = 1700。blockRatio 0.95 → 阻塞线 1900，本组用例不走阻塞路径。 */
+  const WIDE2 = { maxContextSize: 2000, triggerRatio: 0.85, blockRatio: 0.95, reservedTokens: 10 };
+
+  /** 与 loop 内 frameworkTokens 同算法，但限定空工具集（本组统一 allowedTools: []）。 */
+  function frameworkOfNoTools(): number {
+    return estimateTextTokens('sys') + estimateTextTokens(JSON.stringify(toAnthropicTools([])));
+  }
+
+  /**
+   * 摘要要过质量闸门：min(200, 当轮序列化输入 × 2%)。本组被压缩段有几百 token，
+   * 闸门线约 25——给 60 字中文摘要（约 60 token）留足余量，避免触发重试打乱行为序列。
+   */
+  const SUMMARY = '交接摘要：'.padEnd(60, '要');
+
+  /** 6 条近期大消息（保留窗口，每条约 304 token）+ count 条旧小消息（被压缩段）。 */
+  function mixedHistory(count: number): StoredMessage[] {
+    const old = Array.from({ length: count }, (_, i) =>
+      i % 2 === 0
+        ? sm({ role: 'user', content: `旧消息${'o'.repeat(40)}` })
+        : sm({ role: 'assistant', content: [textBlock(`旧回复${'o'.repeat(40)}`)] }, 'assistant'),
+    );
+    const recent = Array.from({ length: 6 }, (_, i) =>
+      i % 2 === 0
+        ? sm({ role: 'user', content: `近期消息${'x'.repeat(1200)}` })
+        : sm({ role: 'assistant', content: [textBlock(`近期回复${'x'.repeat(1200)}`)] }, 'assistant'),
+    );
+    return [...old, ...recent];
+  }
+
+  it('估算高估真实占用：压缩后不误置饱和，后续回合照样自动压缩', async () => {
+    const messages = mixedHistory(30);
+    // 压缩前同口径估算。messages 会被 runAgent 就地改写，必须先算再跑
+    const estBefore = estimateTokens(messages) + frameworkOfNoTools();
+    const wire: Array<Record<string, unknown>> = [];
+    const { provider, streamCalls, streamParams } = makeFakeProvider([
+      { textChunks: [], finalContent: [textBlock(SUMMARY)] }, // 第1回合预检压缩
+      {
+        textChunks: [],
+        finalContent: [toolUseBlock('c1', 'nonexistent_tool', {})],
+        // 真实占用 1805：第2回合预检的锚点，用来证明「没被误置饱和」
+        usage: { input_tokens: 1800, output_tokens: 5 } as Anthropic.Usage,
+      },
+      { textChunks: [], finalContent: [textBlock(SUMMARY)] }, // 第2回合预检仍在压缩
+      { textChunks: ['收尾'], finalContent: [textBlock('收尾')] },
+    ]);
+
+    const events = await collect(
+      runAgent({
+        ...baseOpts(provider, messages),
+        allowedTools: [],
+        compaction: WIDE2,
+        compactionModel: 'summary-model',
+        initialUsage: { total: 1750, measuredLength: messages.length },
+        onWireEvent: (e) => wire.push(e as unknown as Record<string, unknown>),
+      }),
+    );
+
+    // 两次摘要调用：压缩后没被误置饱和，自动压缩在后续回合仍然有效
+    // （修复前这里只有一次：第二回合预检被 compactionSaturated 整体跳过）
+    expect(streamCalls()).toBe(4);
+    expect(streamParams().filter((p) => p['model'] === 'summary-model')).toHaveLength(2);
+    const notices = events.filter((e) => e.type === 'notice') as { type: 'notice'; message: string }[];
+    expect(notices.some((n) => n.message.includes('无法进一步压缩'))).toBe(false);
+    expect(events.at(-1)!.type).toBe('turn_done');
+
+    // 压缩后立即发出的 usage 报折算值：锚 1750 ×（压缩后估算 / 压缩前估算）。
+    // estAfter 从 apply_compaction 事件取——它是「压缩完成那一刻」的历史快照，
+    // 正是 loop 折算时用的 messages 状态。不能用最终 messages 反推：到断言那一刻
+    // 第二次压缩已经又改写了一轮，最终 messages 不是第一次压缩后的形状。
+    const applied = wire.find((e) => e.type === 'context.apply_compaction') as
+      | { messages: StoredMessage[] }
+      | undefined;
+    expect(applied).toBeDefined();
+    const estAfter = estimateTokens(applied!.messages) + frameworkOfNoTools();
+    const firstUsage = events.find((e) => e.type === 'usage') as
+      | { type: 'usage'; totalTokens: number }
+      | undefined;
+    expect(firstUsage).toBeDefined();
+    expect(firstUsage!.totalTokens).toBe(Math.round((1750 * estAfter) / estBefore));
+    // 两个口径分居触发线两侧——这正是旧代码误判饱和的输入条件：
+    // 裸估算（estAfter）≥ 1700（判「压不动」），折算值（usage）< 1700（真实占用已回到线下）
+    expect(estAfter).toBeGreaterThanOrEqual(1700);
+    expect(firstUsage!.totalTokens).toBeLessThan(1700);
+  });
+
+  it('折算后仍超触发线：照样置饱和，不因改口径就永不饱和', async () => {
+    const messages = mixedHistory(4);
+    const estBefore = estimateTokens(messages) + frameworkOfNoTools();
+    const wire: Array<Record<string, unknown>> = [];
+    const { provider, streamCalls, streamParams } = makeFakeProvider([
+      { textChunks: [], finalContent: [textBlock(SUMMARY)] }, // 唯一一次摘要调用
+      { textChunks: [], finalContent: [toolUseBlock('c1', 'nonexistent_tool', {})] }, // 第1轮
+      { textChunks: ['收尾'], finalContent: [textBlock('收尾')] }, // 第2轮 end_turn
+    ]);
+
+    const events = await collect(
+      runAgent({
+        ...baseOpts(provider, messages),
+        allowedTools: [],
+        compaction: WIDE2,
+        compactionModel: 'summary-model',
+        initialUsage: { total: 1750, measuredLength: messages.length },
+        onWireEvent: (e) => wire.push(e as unknown as Record<string, unknown>),
+      }),
+    );
+
+    // 被压缩段只有 4 条：压缩后估算不降反升（保真块 + 摘要 + 确认 > 被压掉的 4 条），
+    // 折算值 ≈ 锚点 × 1.03 ≥ 1700 → 必须置饱和，否则每回合都会重压一次
+    expect(streamCalls()).toBe(3);
+    expect(streamParams().filter((p) => p['model'] === 'summary-model')).toHaveLength(1);
+    const notices = events.filter((e) => e.type === 'notice') as { type: 'notice'; message: string }[];
+    expect(notices.some((n) => n.message.includes('无法进一步压缩'))).toBe(true);
+    // usage 报的折算值确实在触发线之上——饱和判定与状态栏显示同源
+    const applied = wire.find((e) => e.type === 'context.apply_compaction') as
+      | { messages: StoredMessage[] }
+      | undefined;
+    expect(applied).toBeDefined();
+    const estAfter = estimateTokens(applied!.messages) + frameworkOfNoTools();
+    const firstUsage = events.find((e) => e.type === 'usage') as
+      | { type: 'usage'; totalTokens: number }
+      | undefined;
+    expect(firstUsage).toBeDefined();
+    expect(firstUsage!.totalTokens).toBe(Math.round((1750 * estAfter) / estBefore));
+    expect(firstUsage!.totalTokens).toBeGreaterThanOrEqual(1700);
+    expect(events.at(-1)!.type).toBe('turn_done');
+  });
+
+  it('溢出保命压缩也按折算口径出 usage：与循环内压缩两条路径同源', async () => {
+    const overflow = new Anthropic.APIError(400, undefined, 'prompt is too long', undefined);
+    const { provider } = makeFakeProvider([
+      { throw: overflow }, // 主请求：溢出
+      { textChunks: [], finalContent: [textBlock(SUMMARY)] }, // 保命 fullCompact 摘要调用
+      { textChunks: ['重试成功'], finalContent: [textBlock('重试成功')] }, // 重试本回合
+    ]);
+    const messages = mixedHistory(4);
+    const estBefore = estimateTokens(messages) + frameworkOfNoTools();
+    const wire: Array<Record<string, unknown>> = [];
+
+    const events = await collect(
+      runAgent({
+        ...baseOpts(provider, messages),
+        allowedTools: [],
+        // 窗口给大值：预检不触发，只有 API 报错这条路径能压缩
+        compaction: { maxContextSize: 1_000_000, triggerRatio: 0.85, blockRatio: 0.95, reservedTokens: 10 },
+        initialUsage: { total: 1750, measuredLength: messages.length },
+        onWireEvent: (e) => wire.push(e as unknown as Record<string, unknown>),
+      }),
+    );
+
+    const usage = events.find((e) => e.type === 'usage') as
+      | { type: 'usage'; totalTokens: number; measuredLength?: number }
+      | undefined;
+    expect(usage).toBeDefined();
+    // 保命压缩改写历史后，旧快照（measuredLength 指向压缩前）不能再用，
+    // 折算值 = 锚点 ×（压缩后估算 / 压缩前估算）——与循环内压缩同一公式。
+    // estAfter 从 apply_compaction 事件取（压缩完成那一刻的历史快照），
+    // 与循环内压缩用的是同一份口径。
+    const applied = wire.find((e) => e.type === 'context.apply_compaction') as
+      | { messages: StoredMessage[] }
+      | undefined;
+    expect(applied).toBeDefined();
+    const estAfter = estimateTokens(applied!.messages) + frameworkOfNoTools();
+    expect(usage!.totalTokens).toBe(Math.round((1750 * estAfter) / estBefore));
+    expect(usage!.totalTokens).not.toBe(estAfter); // 不是裸估算：证明走的是折算路径
+    expect(events.at(-1)!.type).toBe('turn_done');
+  });
+});

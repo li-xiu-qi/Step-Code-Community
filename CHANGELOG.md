@@ -6,10 +6,15 @@
 
 ### Changed
 
+- **`edit_file` 不再要求「先读过」**：原先未读文件直接拒绝，实测 1,605 次 edit 失败里 657 次（41%）是这条，而模型能给出 `old_string` 就说明它有内容来源（grep、bash 输出、上下文里已有的读取结果），每次都要多跑一轮 `read_file` 才能继续，代价是整轮上下文重发。现在只保留「读过之后被外部改动」（`stale`）与「受保护文件」两道——`old_string` 匹配不上会在下面自然报「未找到」，「不唯一」另有检查，两道门槛已经兜住内容正确性。`write_file` 的前置读取不变（整文件覆盖，模型不知道原内容会丢数据）。顺带把 `stale` 的报错补上大小变化（`大小 1234 → 1567 字节（+333）`），模型据此判断是无关小改还是必须重读。
+- **`task_list` 收敛输出体积**：原先无条件返回全部后台任务、`command` 原样输出，而终态任务不从 manager 删除（`task_output` 还要读），长会话能攒到几百条，实测最坏一次返回 400 KB，单这一项就吃掉一个压缩周期的上下文。现在命令压成一行并截断到 120 字符、缺省只返回最近 40 条（按开始时间倒序）、首行给出「共 N 个任务（运行中 M），显示最近 K 个」的汇总，并新增 `status`（all/active/done）与 `limit`（1–200）两个参数。列表的用途是「有哪些任务、什么状态」，不是复现命令原文，截断不损信息。
+- **Skill 清单渲染：分级压缩、单行描述、路由描述保长**：`skillListing` 原先是三段式（全量 / 全部压到 80 字符 / 省略尾部），direct 名单一变大就整体掉到 80 字符，路由 skill 的能力域描述被一刀切没，子技能随之不可达。现在加一级分级压缩：路由型 skill（`skill_routing_map` 顶层 `routing` 的键）保留 320 字符，叶子压到 80，仍超预算才整体降级。同时 `renderSkillLine` 与 `renderRouteChildrenBlock` 把 frontmatter block scalar 的多行描述折成单行，避免一条清单行被换行拆成四五行、字符统计同时失真。`SkillDirectPolicy` 新增 `routerNames`，路由名与 `direct` 名单同源读取，不另存一份名单。
 - **命令名统一为 step-code**：社区版产物的启动命令是 `step-code`（SEA 产物与更新资产均为 step-code-* 命名），退出恢复提示、崩溃续接提示、堆内存告警、`sessions`/`subagents`/`doctor`/`skill` 等命令用法文案、终端窗口标题前缀（`step-code ·`）以及 zh/en 全部文档里的命令示例，统一从 `step` 改为 `step-code`；npm bin 仍保留 `step`/`step-community` 别名未动。
 
 ### Added
 
+- **`step tool usage [global] [json]`**：工具调用统计。按工具聚合调用次数、失败数、成功率、结果体积（总/中位/峰值）、耗时（总/中位）与 30/90 天分档，另附「调用最少的 8 个」清单，供判断哪个工具用得少、哪个工具在烧上下文。数据源是会话 wire 的 `tool.settle` 事件，不需要额外埋点，口径与会话历史一致；与 `step skill usage` 同样只读，不创建 provider、不访问网络。`global` 扫全部工作目录桶，缺省只看当前目录。新增 `src/session/toolUsageReport.ts`、`src/session/toolUsageCommand.ts`、`src/chat/toolUsagePanel.ts` 与 `tests/session/toolUsageReport.test.ts`（5 例，覆盖聚合口径、时间窗口、损坏行容错、空目录与表格输出）。
+- **Skill 分层加载：直接清单与路由清单**：config.toml 新增 `skill_direct` 与 `skill_routing_map`。前者只控制哪些 skill 进入 system prompt 常驻清单，名单外仍保留在注册表，`skill` / `skill_search` 可正常激活；后者指向 JSON 路由清单，顶层 `direct` 支持字符串数组或 `{name}` 对象数组，便于由脚本生成。`skill_direct` 优先于 `skill_routing_map`，路由文件缺失或解析失败回退到全部展示；数组顺序即清单顺序，避免按激活频率动态排序破坏 prompt 前缀缓存。该策略覆盖 TUI、ACP、子 agent（未显式指定 skills 时）与 `/skill usage` 的可见性判定。路由清单还可带 `routing` 表表达“路由 skill → 直接子 skill”；激活路由 skill 时，`skill` 工具与 `/skill` 命令把该路由的直接子清单注入同一段技能正文（描述截断 160 字符），子 skill 仍走懒加载，子节点本身也可以是路由，因此支持任意层级的图谱式加载。
 - **`/usage` 子 agent 维度与子会话计费落盘**：子 agent 运行时产生的 `model.usage` 事件透传父会话事件日志时打上 `subagentSessionId` 归属标签（取子会话持久 id，resume/fork 后不漂移）；`/usage` 与 `/usage --all` 的主表之外，凡统计窗口内有子 agent 往返，另附一张按子会话分组的附表（轮次、计费量、总量、用过的模型，id 截断 8 位可回 subagents/ 目录定位快照）。子会话的计费总量同时随快照落盘为 `tokensUsed` 字段，resume 从旧值接着累计，交互式跑完事后也能回答「这个子 agent 一共烧了多少」。交互退出时的一行汇总在有子 agent 消耗时追加「（含子 agent N tok）」；无头模式（`-p --output-format json/stream-json`）的 result 事件新增 `subagentBilledTokens` 字段（无子 agent 往返时恒为 0），主循环 `usage.billedTotal` 只反映主会话最后一轮、不含子 agent，这一字段补齐了该盲区。
 - **`/usage` 支持按时间看用量**：新增 `-d` / `-w` / `-m` 三个短参数，分别按日、周、月汇总本工作目录全部会话的 token 消耗。每个时间段一行，给出轮次、token 总量、占比与一条按量归一的横条，趋势一眼可读；缺省回看最近 14 天 / 8 周 / 2 个月，可跟数字自定义（`/usage -m 6` 看 6 个月）。时间按本机日历切分（周从周一起算），与原有的按模型视角互补：一个回答「什么时候烧得多」，一个回答「哪个模型烧得多」。token 累计到十亿后自动换算为 B（如 10.8B），不再用 M 硬撑。统计走桶内增量缓存：首次建立索引需十几秒（有提示），日常查询在百毫秒级。
 - **Kimi 开放平台联网搜索**：`web_search` 可将 `[search.kimi].url` 设为 `https://api.moonshot.cn/v1/tools`，使用开放平台 Basic 搜索。请求会携带结果条数并缓存返回正文，Coding Plan 的默认调用方式不变。
@@ -30,6 +35,7 @@
 
 ### Fixed
 
+- **压缩饱和误判导致上下文失控**：三条压缩路径（`shouldBlock`/堆压力分支、`shouldCompact` 分支、overflow 保命压缩分支）在压缩成功后用裸字符估算 `estimatedUsedWithFramework()` 判饱和。该估算口径只算 messages、不含 system prompt 与 tools schema，与真实占用有系统性偏差且方向随内容成分变化——低估（实测 185.8k vs 380.9k）导致压完仍判「没超线」、每回合白烧一次摘要请求；高估（图片场景每张按 1500 token 常数计，缩略图真实视觉 token 远低于此）导致误置 `compactionSaturated`，而它一置就是整个 run，自动压缩从此缺席，上下文一路涨到 76 万（实测峰值 760,320 / 配置上限 300,000，2.5 倍），每轮重发。现在压缩后占用按「估算比 × 压缩前真实值」折算（新增 `scaledUsedAfterCompaction`），估算只借「比例」（estAfter / estBefore），绝对值锚在压缩前的真实 usage 上，两个方向都保住；`lastUsage` 一并按折算值重建（不再置 `undefined`），避免下一轮预检退化为估算兜底。回归测试落在 `tests/agent/loopCompactionPreflight.test.ts` 的「压缩饱和判据的口径」组，覆盖高估不误置、折算后仍超线照置、overflow 路径同源三条。
 - **高负载下 bash 转后台仍可能切掉孙进程尾部输出**：进程退出后的排空空闲闸从 500ms 提高到 1000ms。此前全量测试中出现一次孙进程 tick 间隔被拖过 500ms，前台任务被提前结算，6 个 tick 只收 1 个。现在持续输出更容易被续等收全，硬上限仍为 5s；真正已空闲的命令最多多等 500ms。
 - **图片输入回顾后丢图或只取回摘要**：↑↓ 现在按当前会话的结构化历史取回输入，resume 后也会重建有效图片占位符，原图可直接重发；`/new` 不再回落到上一会话的旧编号。`/history`、双击 Esc 回退和 `/history N` 同样取回完整输入并恢复原图，不再把列表摘要或附件路径机器标记填进输入框。已经失效的占位符会明确阻止发送，附件文件丢失时也会提示重新贴图。
 - **外部 Agent 与前台命令的进程收束不完整**：Codex app-server 在正常完成、异常退出和用户中断后都会关闭 stdin 并清理进程树，结果等清理收束后再交付，避免高负载下残留进程与后续任务竞争资源。bash 前台命令按 Esc 中断时同步释放前台名额，不再让管理器一直显示任务仍在运行；中断后还会等 stdio 排空再结算，刚 echo 出的输出不再被立即快照丢掉。

@@ -367,6 +367,31 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
    */
   const estimatedUsedWithFramework = (): number => estimateTokens(messages) + frameworkTokens;
   /**
+   * 压缩后的上下文占用折算：估算只借「比例」，绝对值锚在压缩前的真实口径上。
+   *
+   * 为什么压缩后不能直接拿 `estimatedUsedWithFramework()` 判饱和：字符估算与真实
+   * token 之间有系统性偏差，且**方向随内容成分变化**——实测同一口径既有「只有真实
+   * 占用一半」（中英混合长文本：estimateTokens 185.8k vs 真实 380.9k），也有图片
+   * 场景的数倍高估（每张图按 1500 token 常数计，缩略图的真实视觉 token 远低于此）。
+   * 拿带偏差的值判饱和，两个方向都出事：
+   *   低估 → 压完仍判「没超线」，下一轮预检又压一次，每回合白烧一次摘要请求；
+   *   高估 → 压完误判「压不动了」，而 compactionSaturated 一置就是整个 run，
+   *         自动压缩从此缺席，上下文一路涨到 API 报 overflow 才被动补救
+   *         （实测峰值 760,320 / 配置上限 300,000，2.5 倍）。
+   *
+   * 折算把偏差当比例用：`estAfter / estBefore` 只捕捉本次压缩的缩减比（框架开销在
+   * 压缩前后不变，天然含在比值里，不会虚增压缩率），乘以压缩前的真实占用，得到压缩后
+   * 真实占用的近似值——偏差在比值中约掉，绝对值始终锚在真实测量上。没压动（比值 1）时
+   * 结果即压缩前真实值，那也正是「确实压不动」的判定。
+   *
+   * `estBefore ≤ 0`（空历史且无框架开销）时无比例可借，退回压缩后估算。
+   */
+  const scaledUsedAfterCompaction = (usedBefore: number, estBefore: number): number => {
+    const estAfter = estimatedUsedWithFramework();
+    if (estBefore <= 0) return estAfter;
+    return Math.max(0, Math.round((usedBefore * estAfter) / estBefore));
+  };
+  /**
    * 压缩饱和标记：一次压缩做完后**仍然**超阈值，说明剩下的历史压不动了
    * （保留窗口内的消息本身就超预算，或摘要请求反复失败）。
    *
@@ -481,6 +506,10 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
         lastUsage !== undefined
           ? lastUsage.total + estimateTokens(messages.slice(lastUsage.measuredLength))
           : estimatedUsedWithFramework();
+      // 压缩前估算基线。maybeCompact 会就地改写 messages，压缩后再也算不出
+      // 「压缩前」的估算——饱和判据要用的比例必须在改写前取快照
+      // （见 scaledUsedAfterCompaction）。
+      const preflightEstimate = estimatedUsedWithFramework();
 
       // 堆水位压力：token 未达阈值但内存占用高时也触发压缩。
       // 历史上四次 OOM 有三次是在 token 占用不高时炸的（base64 图片、SlicedString、
@@ -517,10 +546,15 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
         );
         if (outcome.acted) {
           compactionCount++;
-          lastUsage = undefined;
+          // 压缩后占用按「估算比 × 压缩前真实值」折算，重建 lastUsage 后再判饱和：
+          // 裸字符估算的偏差两个方向都能误判（见 scaledUsedAfterCompaction）。
+          // 快照一并重建——置 undefined 会让下一轮预检退化为估算兜底，刚刚测到的
+          // 真实锚点白白丢掉；而旧快照的 measuredLength 指向压缩前长度，直接用会漏算。
+          const scaledUsed = scaledUsedAfterCompaction(preflightUsed, preflightEstimate);
+          lastUsage = { total: scaledUsed, measuredLength: messages.length };
           yield { type: 'notice', message: t('loop.autoCompacted') };
-          yield { type: 'usage', totalTokens: estimatedUsedWithFramework(), measuredLength: messages.length };
-          if (shouldCompact(estimatedUsedWithFramework(), compaction)) {
+          yield { type: 'usage', totalTokens: scaledUsed, measuredLength: messages.length };
+          if (shouldCompact(scaledUsed, compaction)) {
             compactionSaturated = true;
             yield { type: 'notice', message: t('loop.overflow.noCompact') };
           }
@@ -546,10 +580,15 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
         );
         if (outcome.acted) {
           compactionCount++;
-          lastUsage = undefined;
+          // 压缩后占用按「估算比 × 压缩前真实值」折算，重建 lastUsage 后再判饱和：
+          // 裸字符估算的偏差两个方向都能误判（见 scaledUsedAfterCompaction）。
+          // 快照一并重建——置 undefined 会让下一轮预检退化为估算兜底，刚刚测到的
+          // 真实锚点白白丢掉；而旧快照的 measuredLength 指向压缩前长度，直接用会漏算。
+          const scaledUsed = scaledUsedAfterCompaction(preflightUsed, preflightEstimate);
+          lastUsage = { total: scaledUsed, measuredLength: messages.length };
           yield { type: 'notice', message: t('loop.autoCompacted') };
-          yield { type: 'usage', totalTokens: estimatedUsedWithFramework(), measuredLength: messages.length };
-          if (shouldCompact(estimatedUsedWithFramework(), compaction)) {
+          yield { type: 'usage', totalTokens: scaledUsed, measuredLength: messages.length };
+          if (shouldCompact(scaledUsed, compaction)) {
             compactionSaturated = true;
             yield { type: 'notice', message: t('loop.overflow.noCompact') };
           }
@@ -728,6 +767,15 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
           Math.floor((opts.userMessageBudget?.maxTokens ?? COMPACT_USER_MESSAGE_MAX_TOKENS) * ratio),
         );
         let acted = false;
+        // 压缩前锚点与估算基线：messages 随后被就地改写，折算口径（见
+        // scaledUsedAfterCompaction）所需的两个快照必须在改写前取。
+        // 锚点与预检同口径（上次真实 usage + 其后的估算增量）——溢出请求本身被
+        // API 拒绝、拿不到 usage，这是能拿到的最接近真实占用的值。
+        const overflowUsedBefore =
+          lastUsage !== undefined
+            ? lastUsage.total + estimateTokens(messages.slice(lastUsage.measuredLength))
+            : estimatedUsedWithFramework();
+        const overflowEstBefore = estimatedUsedWithFramework();
         // 溢出保命路径：不带 cacheGate（腾空间优先于保缓存），门槛也压到 1 token（能省就省）
         const micro = microCompact(messages, keepRecent, undefined, 1);
         if (micro.clearedCount > 0) {
@@ -771,18 +819,22 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
         }
         // 溢出保命压缩同样落 apply_compaction 事件（与循环内压缩同一事实源口径）
         opts.onWireEvent?.({ type: 'context.apply_compaction', ts: new Date().toISOString(), messages: [...messages] });
-        lastUsage = undefined; // 历史已重写，快照失效（否则下一轮预检会漏算）
+        // 历史已重写，旧快照的 measuredLength 指向压缩前长度，直接用会让下一轮预检
+        // 漏算压缩后新增的消息。按折算口径重建快照（见 scaledUsedAfterCompaction），
+        // 饱和判检与状态栏刷新也改用折算值，与循环内压缩两条路径口径一致。
+        const overflowScaledUsed = scaledUsedAfterCompaction(overflowUsedBefore, overflowEstBefore);
+        lastUsage = { total: overflowScaledUsed, measuredLength: messages.length };
         // 保命压缩已是最激进的一档（keepRecent 与用户原话预算都按 ratio 收紧过）。它做完仍
         // 超阈值，说明真的压不动了——此时置饱和，避免 `iter--` 重试后回到循环顶部又立刻压
         // 一次（保命压缩这条路径原本绕过了饱和守卫，会连发两次摘要请求）。
-        if (shouldCompact(estimatedUsedWithFramework(), compaction)) {
+        if (shouldCompact(overflowScaledUsed, compaction)) {
           compactionSaturated = true;
         }
         yield { type: 'notice', message: t('loop.overflow.retried') };
         // 状态栏刷新：本分支此前**漏了**这一条，导致保命压缩后占用数字仍停在压缩前的
         // 旧值，用户看到「提示压缩了、数字没动」，进而怀疑压缩没生效。循环内压缩分支
         // 早已这么做并写了注释说明理由，两条压缩路径的显示口径必须一致。
-        yield { type: 'usage', totalTokens: estimatedUsedWithFramework(), measuredLength: messages.length };
+        yield { type: 'usage', totalTokens: overflowScaledUsed, measuredLength: messages.length };
         iter--; // 抵消本轮自增，重试当前回合
         continue;
       }
