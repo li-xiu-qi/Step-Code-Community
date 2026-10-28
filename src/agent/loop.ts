@@ -91,6 +91,29 @@ function continuationStopMessage(
 const KEEP_RECENT = 6;
 /** 单次 runAgent 内因溢出触发强制压缩重试的上限，防死循环。 */
 const MAX_OVERFLOW_RETRIES = 3;
+/**
+ * 真实 usage 快照：压缩预检的基准值。
+ *
+ * `total` 是 provider 报的上下文占用，`measuredLength` 是它覆盖到历史的下标，
+ * 其后的新增消息按字符估算叠加。
+ *
+ * `measured` 区分这份值的来源，是两个不同问题：
+ * - `true`：provider 直接报的（或按比例从真实值折算且可信的），可作为「实测锚」；
+ * - `false`：压缩后按估算比折算出来的近似值。它比纯估算准，但不是实测——
+ *   下一轮预检可以继续用它（否则会退化到更差的纯估算），但诊断「多久没拿到真实
+ *   usage」时必须能把它和实测区分开。
+ *
+ * `envelope` 是这份快照成立时的请求信封指纹（见 `usageEnvelope`）。切换模型或
+ * provider 后旧快照不再可比：同一份历史在不同分词表下的 token 数不同，拿旧模型的
+ * 实测值判新模型的上下文是系统性误差。指纹不匹配即按「无快照」处理。
+ */
+export interface UsageSnapshot {
+  total: number;
+  measuredLength: number;
+  /** 缺省视为 true，兼容不关心来源的调用方。 */
+  measured?: boolean;
+  envelope?: string;
+}
 export interface RunAgentOptions {
   provider: ChatProvider;
   system: string;
@@ -134,8 +157,11 @@ export interface RunAgentOptions {
    *
    * 调用方（TUI / 无头入口）本就在维护同语义的显示口径，传进来即可让首回合也用真实基准。
    * `measuredLength` = 该 total 覆盖到历史的哪个下标，其后的新增消息按估算叠加。
+   *
+   * 调用方切换模型 / provider 时必须一并清掉（或让 `envelope` 对不上）：跨模型的 token
+   * 数不可比，沿用旧锚会把新模型的上下文判错。
    */
-  initialUsage?: { total: number; measuredLength: number };
+  initialUsage?: UsageSnapshot;
   /** 压缩摘要专用模型覆盖（大小模型协同）。省略 = 用 provider 默认模型压缩。 */
   compactionModel?: string;
   /**
@@ -337,10 +363,45 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
    * 初值取自 `opts.initialUsage`：本函数每次调用都重建局部状态，而用户每提交一条消息
    * 就是一次新调用。不接住外部快照的话首回合必然退回估算，实测那个口径只有真实占用的
    * 一半，于是单回合的纯对话轮永远按被低估的数字判断，长会话能一路涨到接近满窗仍不压缩。
+   *
+   * `envelope` 是这份快照成立时的请求信封指纹（见 usageEnvelope）。切换模型 / provider
+   * 之后旧快照不再可比——不同模型对同一份历史的分词与计费都不同，拿旧值当锚会产生
+   * 系统性误差。指纹不匹配时按「无快照」处理，退回估算（估算虽粗，至少口径自洽）。
    */
-  let lastUsage: { total: number; measuredLength: number } | undefined = opts.initialUsage;
+  let lastUsage: UsageSnapshot | undefined = opts.initialUsage;
   /** 最后一轮的 stopReason（turn_done 出口带出，供子 agent 结构化终态）。 */
   let lastTurnStopReason: StopReason | undefined;
+  /**
+   * 请求信封指纹：决定「上一轮 usage 还能不能当锚」的判据。
+   *
+   * 三个成分：provider 名、模型名、工具集签名。这三样任一变化，同一份历史发出去的
+   * 实际 token 数都会变——不同模型分词表不同、不同工具集 schema 体积不同。
+   *
+   * 为什么需要它：`lastUsage` 只记 total 与覆盖下标，不记「这个 total 是哪个信封测出来的」。
+   * 用户 `/model` 切模型后，旧模型的 usage 仍被当新模型的锚，而两个模型对同一份历史的
+   * 计费可能差几十个百分点。判据缺失时这个误差没有任何信号能暴露。
+   *
+   * 为什么不含 system prompt：system 变化表现为「历史被改写」，由压缩路径的
+   * `measuredLength` 重建覆盖；把它放进指纹会让每次 system 刷新都丢弃有效锚点，
+   * 而 system 变化对 token 数的影响远小于换模型。
+   */
+  const usageEnvelope = ((): string => {
+    const toolSig = estimateTextTokens(JSON.stringify(toAnthropicTools(allowedTools)));
+    return `${providerName ?? ''}|${model ?? ''}|${toolSig}`;
+  })();
+  /**
+   * 取当前可用的 usage 快照：信封不匹配的一律视为不存在。
+   *
+   * 集中成一个函数，是因为预检、溢出保命、状态栏三处都要读它。散着写「先判信封再用」
+   * 的重复条件，漏一处就会让某条路径悄悄用上跨模型的旧锚。
+   */
+  const usableUsage = (): UsageSnapshot | undefined => {
+    if (lastUsage === undefined) return undefined;
+    // 缺省 envelope（外部传入的旧式 initialUsage）视为匹配：无法判断时沿用旧行为，
+    // 不能因为加了校验就把既有调用方的首回合基准全部作废。
+    if (lastUsage.envelope !== undefined && lastUsage.envelope !== usageEnvelope) return undefined;
+    return lastUsage;
+  };
   /**
    * 框架侧固定开销（system prompt + tools schema）的估算值。
    *
@@ -375,7 +436,7 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
    * 场景的数倍高估（每张图按 1500 token 常数计，缩略图的真实视觉 token 远低于此）。
    * 拿带偏差的值判饱和，两个方向都出事：
    *   低估 → 压完仍判「没超线」，下一轮预检又压一次，每回合白烧一次摘要请求；
-   *   高估 → 压完误判「压不动了」，而 compactionSaturated 一置就是整个 run，
+   *   高估 → 压完误判「压不动了」，旧实现用布尔饱和标记，一置就是整个 run，
    *         自动压缩从此缺席，上下文一路涨到 API 报 overflow 才被动补救
    *         （实测峰值 760,320 / 配置上限 300,000，2.5 倍）。
    *
@@ -392,14 +453,36 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
     return Math.max(0, Math.round((usedBefore * estAfter) / estBefore));
   };
   /**
-   * 压缩饱和标记：一次压缩做完后**仍然**超阈值，说明剩下的历史压不动了
-   * （保留窗口内的消息本身就超预算，或摘要请求反复失败）。
+   * 上一次压缩后的占用 —— 压缩的「可达下限」。
    *
-   * 不设这个标记的后果是实测出来的：预检每回合都判一次，饱和状态下就变成每回合白烧
-   * 一次摘要请求——花钱、拖慢、且每次都压不下来。所以饱和后本 run 内不再自动压缩，
-   * 改为明确告知用户「压不下去了，请 /compact 或 /new」，把决定权交回去。
+   * 用途：判断「继续压缩还有没有意义」。压缩保留最近 `KEEP_RECENT` 条窗口，压完剩下的
+   * 就是那个窗口加摘要。若**压完仍超阈值**，说明窗口本身超预算，再压一次落点几乎不变。
+   * 所以「下限在线上」就足以判定这一轮压缩无收益，跳过它。
+   *
+   * **为什么不沿用布尔饱和标记**：布尔标记一置就是整个 run，误判一次即永久失效。
+   * 实测过这个代价——估算高估（图片按 1500/张常数计）误置标记后，自动压缩从此缺席，
+   * 上下文一路涨到 760,320（配置上限 300,000 的 2.5 倍），中间没有任何提示。
+   *
+   * 现在的两个降级（都在把「一次误判」的后果从永久缩到临时）：
+   * ① 判据用折算后的真实口径（见 scaledUsedAfterCompaction），不再拿裸估算判；
+   * ② 占用回到阈值线下就清除本值（`!shouldCompact(preflightUsed)` 分支），
+   *    用户 /compact、历史截断之后压缩立刻恢复可用。
+   *
+   * 与 Kimi Code 的 `lastCompactedTokenCount` 是同一思路（见
+   * targets/COMPARISON-token计数与压缩阈值四家对比.md）。
    */
-  let compactionSaturated = false;
+  let lastCompactedUsed: number | undefined;
+  /**
+   * 摘要请求**失败**后的熔断标记。与 `lastCompactedUsed` 分开，因为两者性质不同：
+   *
+   * - 压不动（`lastCompactedUsed`）：压缩本身成功，只是没腾出空间 → 跳过这一次即可；
+   * - 压失败（本标记）：摘要请求报错（网络、配额、模型不可用）→ 继续每回合重试会
+   *   把一次故障放大成每回合一次故障。这是真正需要「本 run 内停止重试」的情形。
+   *
+   * 布尔语义在这里是恰当的：它描述的是「这个 run 里摘要通道已经坏了」，不是
+   * 「上下文压不动了」——后者会随历史增长而变化，前者不会。
+   */
+  let compactionBroken = false;
   let compactionCount = 0; // 本 turn 压缩次数，受 maxCompactionPerTurn 限制
   // 堆压力未解除前，一次 full 压缩后不再反复发摘要；压力回落后重新允许。
   let heapCompactionCoolingDown = false;
@@ -501,15 +584,37 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
     //
     // 所以压缩检查不能只挂在某一种回合结局上：**每次发请求前都要判一次**，这是
     // 唯一能覆盖全部路径的位置。
-    if (compaction !== undefined && !compactionSaturated) {
+    if (compaction !== undefined && !compactionBroken) {
+      const anchor = usableUsage();
       const preflightUsed =
-        lastUsage !== undefined
-          ? lastUsage.total + estimateTokens(messages.slice(lastUsage.measuredLength))
+        anchor !== undefined
+          ? anchor.total + estimateTokens(messages.slice(anchor.measuredLength))
           : estimatedUsedWithFramework();
       // 压缩前估算基线。maybeCompact 会就地改写 messages，压缩后再也算不出
       // 「压缩前」的估算——饱和判据要用的比例必须在改写前取快照
       // （见 scaledUsedAfterCompaction）。
       const preflightEstimate = estimatedUsedWithFramework();
+      /**
+       * 压缩是否已到「压不动」的地步：上次压完的占用（可达下限）仍在阈值之上。
+       *
+       * 为什么这个判据成立：压缩保留最近 `KEEP_RECENT` 条窗口，压完剩下的就是那个窗口
+       * 加摘要。如果**压完仍然超阈值**，说明窗口本身就超预算；再压一次保留的还是差不多
+       * 大的窗口，落点几乎不变。所以「下限在线上」是压缩无效的充分信号。
+       *
+       * 与旧的布尔饱和标记的区别（两处，都在防「误判一次即永久失效」）：
+       * ① 判据来源换成了折算后的真实口径（见 scaledUsedAfterCompaction），不再拿裸字符
+       *    估算判——旧代码正是在这里被高估误导，一置就是整个 run（实测涨到 760,320）。
+       * ② 下限随历史回落而清除（见下方 `!shouldCompact` 分支）：用户手动 /compact、
+       *    历史被截断之后占用掉到线下，下限就不再代表可达值，标记随之解除。
+       */
+      const compactionFutile =
+        lastCompactedUsed !== undefined &&
+        shouldCompact(lastCompactedUsed, compaction) &&
+        shouldCompact(preflightUsed, compaction);
+      const compactAllowed = !compactionFutile;
+      // 占用已回到线下：上次记录的「下限」不再代表可达值（用户 /compact、历史截断、
+      // 切会话都会造成），清掉标记让后续增长能重新触发压缩。
+      if (!shouldCompact(preflightUsed, compaction)) lastCompactedUsed = undefined;
 
       // 堆水位压力：token 未达阈值但内存占用高时也触发压缩。
       // 历史上四次 OOM 有三次是在 token 占用不高时炸的（base64 图片、SlicedString、
@@ -524,7 +629,7 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
       }
 
       // blockRatio 命中或新的堆压力：强制阻塞压缩，不计入 maxCompactionPerTurn 限制
-      if (shouldBlock(preflightUsed, compaction) || compactForHeap) {
+      if ((shouldBlock(preflightUsed, compaction) || compactForHeap) && compactAllowed) {
         const outcome = await maybeCompact(
           provider,
           messages,
@@ -551,18 +656,21 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
           // 快照一并重建——置 undefined 会让下一轮预检退化为估算兜底，刚刚测到的
           // 真实锚点白白丢掉；而旧快照的 measuredLength 指向压缩前长度，直接用会漏算。
           const scaledUsed = scaledUsedAfterCompaction(preflightUsed, preflightEstimate);
-          lastUsage = { total: scaledUsed, measuredLength: messages.length };
+          lastUsage = { total: scaledUsed, measuredLength: messages.length, measured: false, envelope: usageEnvelope };
           yield { type: 'notice', message: t('loop.autoCompacted') };
           yield { type: 'usage', totalTokens: scaledUsed, measuredLength: messages.length };
+          // 单调守卫记账：记下这次压完的占用，下一轮据此判断「有没有涨」。
+          // 仍超阈值时只提示、不关闭自动压缩——历史继续增长会让占用越过这条线，
+          // 届时压缩恢复（旧实现在这里置布尔饱和，一置就是整个 run）。
+          lastCompactedUsed = scaledUsed;
           if (shouldCompact(scaledUsed, compaction)) {
-            compactionSaturated = true;
             yield { type: 'notice', message: t('loop.overflow.noCompact') };
           }
         } else if (outcome.attemptedButFailed) {
-          compactionSaturated = true;
+          compactionBroken = true;
           yield { type: 'notice', message: t('loop.compactFailed') };
         }
-      } else if (shouldCompact(preflightUsed, compaction) && compactionCount < (compaction.maxCompactionPerTurn ?? Infinity)) {
+      } else if (compactAllowed && shouldCompact(preflightUsed, compaction) && compactionCount < (compaction.maxCompactionPerTurn ?? Infinity)) {
         const outcome = await maybeCompact(
           provider,
           messages,
@@ -585,20 +693,23 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
           // 快照一并重建——置 undefined 会让下一轮预检退化为估算兜底，刚刚测到的
           // 真实锚点白白丢掉；而旧快照的 measuredLength 指向压缩前长度，直接用会漏算。
           const scaledUsed = scaledUsedAfterCompaction(preflightUsed, preflightEstimate);
-          lastUsage = { total: scaledUsed, measuredLength: messages.length };
+          lastUsage = { total: scaledUsed, measuredLength: messages.length, measured: false, envelope: usageEnvelope };
           yield { type: 'notice', message: t('loop.autoCompacted') };
           yield { type: 'usage', totalTokens: scaledUsed, measuredLength: messages.length };
+          // 单调守卫记账（理由同上面 blockRatio 分支）：只记录，不关闭自动压缩。
+          lastCompactedUsed = scaledUsed;
           if (shouldCompact(scaledUsed, compaction)) {
-            compactionSaturated = true;
             yield { type: 'notice', message: t('loop.overflow.noCompact') };
           }
         } else if (outcome.attemptedButFailed) {
-          compactionSaturated = true;
+          compactionBroken = true;
           yield { type: 'notice', message: t('loop.compactFailed') };
         }
       } else if (shouldCompact(preflightUsed, compaction) && compactionCount >= (compaction.maxCompactionPerTurn ?? Infinity)) {
-        // 达到 maxCompactionPerTurn 上限，不再自动压缩，标记饱和
-        compactionSaturated = true;
+        // 达到 maxCompactionPerTurn 上限。这是**本 turn** 的配额用完，不是「压不动」，
+        // 所以不置任何跨回合标记——下一轮重新计数，压缩照常可用。
+        // （旧实现在这里置布尔饱和，等于把「本 turn 次数用尽」误当成「本 run 永久饱和」。）
+        yield { type: 'notice', message: t('loop.overflow.noCompact') };
       }
     }
     // 每回合重新组装 tools：tool_search 等动态注册的工具（DYNAMIC_TOOLS）在下一回合
@@ -672,7 +783,12 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
     // （= 发请求那一刻的历史长度），与 tool_use 分支既有算法口径一致：
     // 真实 usage 覆盖到 lenBefore，其后的新增消息用字符估算叠加。
     if (outcome.usage !== undefined) {
-      lastUsage = { total: usageTotalTokens(outcome.usage), measuredLength: lenBefore };
+      lastUsage = {
+        total: usageTotalTokens(outcome.usage),
+        measuredLength: lenBefore,
+        measured: true,
+        envelope: usageEnvelope,
+      };
     }
     // usage 落盘：每轮一条，是上下文占用类问题唯一的事后审计凭据（详见 WireEvent['model.usage'] 注释）。
     // 放在 switch **之前**的公共位置：三个停止原因分支各有一处 usage yield，在分支里落盘会漏掉
@@ -771,9 +887,10 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
         // scaledUsedAfterCompaction）所需的两个快照必须在改写前取。
         // 锚点与预检同口径（上次真实 usage + 其后的估算增量）——溢出请求本身被
         // API 拒绝、拿不到 usage，这是能拿到的最接近真实占用的值。
+        const overflowAnchor = usableUsage();
         const overflowUsedBefore =
-          lastUsage !== undefined
-            ? lastUsage.total + estimateTokens(messages.slice(lastUsage.measuredLength))
+          overflowAnchor !== undefined
+            ? overflowAnchor.total + estimateTokens(messages.slice(overflowAnchor.measuredLength))
             : estimatedUsedWithFramework();
         const overflowEstBefore = estimatedUsedWithFramework();
         // 溢出保命路径：不带 cacheGate（腾空间优先于保缓存），门槛也压到 1 token（能省就省）
@@ -823,13 +940,18 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
         // 漏算压缩后新增的消息。按折算口径重建快照（见 scaledUsedAfterCompaction），
         // 饱和判检与状态栏刷新也改用折算值，与循环内压缩两条路径口径一致。
         const overflowScaledUsed = scaledUsedAfterCompaction(overflowUsedBefore, overflowEstBefore);
-        lastUsage = { total: overflowScaledUsed, measuredLength: messages.length };
-        // 保命压缩已是最激进的一档（keepRecent 与用户原话预算都按 ratio 收紧过）。它做完仍
-        // 超阈值，说明真的压不动了——此时置饱和，避免 `iter--` 重试后回到循环顶部又立刻压
-        // 一次（保命压缩这条路径原本绕过了饱和守卫，会连发两次摘要请求）。
-        if (shouldCompact(overflowScaledUsed, compaction)) {
-          compactionSaturated = true;
-        }
+        lastUsage = {
+          total: overflowScaledUsed,
+          measuredLength: messages.length,
+          measured: false,
+          envelope: usageEnvelope,
+        };
+        // 保命压缩已是最激进的一档（keepRecent 与用户原话预算都按 ratio 收紧过）。它做完
+        // 仍超阈值，说明这一次真的没压动——记入单调守卫，避免 `iter--` 重试后回到循环顶部
+        // 又立刻压一次（保命压缩这条路径原本绕过了饱和守卫，会连发两次摘要请求）。
+        // 但只记「这次没压动」，不关闭本 run 的自动压缩：历史继续增长会让占用越过这条线，
+        // 届时压缩恢复。旧实现在这里置布尔饱和，等于把一次无效压缩升级成永久失效。
+        lastCompactedUsed = overflowScaledUsed;
         yield { type: 'notice', message: t('loop.overflow.retried') };
         // 状态栏刷新：本分支此前**漏了**这一条，导致保命压缩后占用数字仍停在压缩前的
         // 旧值，用户看到「提示压缩了、数字没动」，进而怀疑压缩没生效。循环内压缩分支

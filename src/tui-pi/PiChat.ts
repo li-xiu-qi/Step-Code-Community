@@ -75,7 +75,8 @@ import { aggregateModelUsage, aggregateSubagentUsage, DEFAULT_BUCKET_LIMIT, type
 import { buildSkillUsageReport } from '../session/skillActivationCommand.js';
 import { formatSkillUsageReport } from '../chat/skillUsagePanel.js';
 import type { WireEvent } from '../agent/wirelog.js';
-import { renderSkillActivation, skillListing, SKILL_LISTING_BUDGET, type SkillRegistry } from '../skill/registry.js';
+import { renderSkillActivation, SKILL_LISTING_BUDGET, skillRouteChildrenForConfig, type SkillDefinition, type SkillRegistry } from '../skill/registry.js';
+import { skillListingForConfig } from '../skill/routing.js';
 import type { ReflectOptions } from '../agent/reflect.js';
 import { REFLECT_EMPTY_HISTORY, REFLECT_NO_FINDINGS, runReflect } from '../agent/reflect.js';
 import type { DreamOptions } from '../agent/dream.js';
@@ -3412,7 +3413,19 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
       return;
     }
     this.push({ kind: 'note', text: `已激活技能 ${def.name}` });
-    await this.runTurn(renderSkillActivation(def, args), { silent: true });
+    await this.runTurn(renderSkillActivation(def, args, this.routeChildrenFor(def.name)), { silent: true });
+  }
+
+  /** 按 skill_routing_map 取某个路由 skill 的直接子技能定义；没有路由清单时返回空。 */
+  private routeChildrenFor(name: string): SkillDefinition[] {
+    const names = skillRouteChildrenForConfig(
+      { skillRoutingMap: this.deps.ctx.skillRoutingMap },
+      this.deps.ctx.cwd,
+      name,
+    );
+    return names
+      .map((child) => this.deps.skillsRef.current.skills.get(child))
+      .filter((s): s is SkillDefinition => s !== undefined);
   }
 
   /**
@@ -3475,7 +3488,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     for (const name of skillNames) {
       const def = this.deps.skillsRef.current.skills.get(name);
       if (def !== undefined) {
-        parts.push(renderSkillActivation(def, ''));
+        parts.push(renderSkillActivation(def, '', this.routeChildrenFor(def.name)));
       }
     }
 
@@ -3844,7 +3857,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
 
   private async buildContextReport(): Promise<string> {
     try {
-      const skills = skillListing(this.deps.skillsRef.current, this.deps.config.skillListingBudget);
+      const skills = skillListingForConfig(this.deps.skillsRef.current, this.deps.config, this.deps.ctx.cwd);
       const subagents = subagentListing([...this.deps.subagentRegistry.values()]);
       const memory = this.deps.config.memory?.enabled === true
         ? memorySection(scanMemory(this.deps.ctx.cwd))
@@ -4536,7 +4549,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
       // 压缩请求使用父会话的 system prompt + tools → 前缀同构 → 命中 prompt cache
       const compactionSystem = composeSystem({
         prefix: this.deps.systemPrefix,
-        skills: skillListing(this.deps.skillsRef.current, this.deps.config.skillListingBudget),
+        skills: skillListingForConfig(this.deps.skillsRef.current, this.deps.config, this.deps.ctx.cwd),
         subagents: subagentListing([...this.deps.subagentRegistry.values()]),
         agentsMd: this.deps.agentsMd,
         memory: this.deps.config.memory?.enabled === true ? memorySection(scanMemory(this.deps.ctx.cwd)) : '',
@@ -4756,6 +4769,13 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
       this.deps.ctx.videoBudgetBytes = undefined;
       this.model = arg;
       this.modelLabel = arg;
+      // 换模型后旧 usage 基准失效：不同模型对同一份历史的分词与计费都不同，
+      // 沿用旧值会让压缩预检按上一个模型的尺度判新模型的上下文（loop.ts 的
+      // 信封校验是第二道防线，这里主动清掉才是根治——状态栏也不该继续显示旧模型的数）。
+      // 清零后首回合退回估算，下一条真实 usage 立刻校正。
+      this.baseTokens = 0;
+      this.measuredLen = 0;
+      this.status.setState({ usedTokens: 0 });
       this.syncStatus();
       this.persist();
       persistPointer();
@@ -4776,6 +4796,11 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     this.model = resolved.model;
     this.modelLabel = this.deps.config.models?.[arg]?.displayName ?? resolved.model;
     this.maxContextSize = resolved.maxContextSize;
+    // 换模型后旧 usage 基准失效（理由同上面未解析分支）：新模型的分词表与计费口径都不同，
+    // 沿用旧 baseTokens 会让压缩预检与状态栏都按上一个模型的尺度判新模型的上下文。
+    this.baseTokens = 0;
+    this.measuredLen = 0;
+    this.status.setState({ usedTokens: 0 });
     this.syncStatus();
     this.persist();
     persistPointer();
@@ -5370,7 +5395,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     // 写完文件后下一轮即被索引到。这一段与 sessionContext 都曾整块漏掉，见 composeSystem 注释。
     const system = composeSystem({
       prefix: this.deps.systemPrefix,
-      skills: skillListing(this.deps.skillsRef.current, this.deps.config.skillListingBudget),
+      skills: skillListingForConfig(this.deps.skillsRef.current, this.deps.config, this.deps.ctx.cwd),
       subagents: subagentListing([...this.deps.subagentRegistry.values()]),
       agentsMd: this.deps.agentsMd,
       memory: this.deps.config.memory?.enabled === true ? memorySection(scanMemory(this.deps.ctx.cwd)) : '',
@@ -5426,6 +5451,8 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
         providerName: this.deps.providerName,
         // 把状态栏的真实 usage 基准交给压缩预检。基准为 0（全新会话尚无真实 usage）时不传：
         // 让 runAgent 走估算路径，那条路径会补上框架侧开销；传 0 会被当成「已测量」而丢掉补偿。
+        // 不传 envelope：调用方无法知道 loop 内部算指纹用的工具集，让 loop 按「无法判断即沿用」
+        // 处理。真正的跨模型防护在 applyModel 清基准（那里知道切换发生了）。
         initialUsage: this.baseTokens > 0 ? { total: this.baseTokens, measuredLength: this.measuredLen } : undefined,
         userMessageBudget: {
           maxTokens: this.deps.config.compaction.userMessageMaxTokens,

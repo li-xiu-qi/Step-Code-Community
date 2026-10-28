@@ -197,10 +197,13 @@ describe('overflow 保命压缩的状态栏刷新', () => {
 });
 
 describe('压缩饱和守卫', () => {
-  it('压过一次仍超阈值：置饱和并提示，本 run 内不再重复烧摘要请求', async () => {
+  it('压过一次仍超阈值：判定压不动并提示，本 run 内不再重复烧摘要请求', async () => {
     // 历史远超阈值，且保留窗口内的消息本身就超预算 → 压一次也压不到阈值以下。
     // 修复前的行为：预检每回合都判一次，于是每回合各烧一次摘要请求（且都压不下来）。
     // 只给 3 个行为，若发生第二次压缩就会 behaviors 用尽而 error。
+    //
+    // 判据是「上次压完的占用（可达下限）仍在线上」而非布尔标记：下限随占用回落
+    // 自动清除，所以这个「不再压」是本轮的，不是整个 run 的永久失效。
     const { provider, streamCalls, streamParams } = makeFakeProvider([
       { textChunks: [], finalContent: [textBlock('早期摘要')] }, // 唯一一次摘要调用
       { textChunks: [], finalContent: [toolUseBlock('c1', 'nonexistent_tool', {})] }, // 第1轮
@@ -479,7 +482,7 @@ describe('压缩饱和判据的口径', () => {
     expect(firstUsage!.totalTokens).toBeLessThan(1700);
   });
 
-  it('折算后仍超触发线：照样置饱和，不因改口径就永不饱和', async () => {
+  it('折算后仍超触发线：判定压不动，不因改口径就永不饱和', async () => {
     const messages = mixedHistory(4);
     const estBefore = estimateTokens(messages) + frameworkOfNoTools();
     const wire: Array<Record<string, unknown>> = [];
@@ -559,5 +562,133 @@ describe('压缩饱和判据的口径', () => {
     expect(usage!.totalTokens).toBe(Math.round((1750 * estAfter) / estBefore));
     expect(usage!.totalTokens).not.toBe(estAfter); // 不是裸估算：证明走的是折算路径
     expect(events.at(-1)!.type).toBe('turn_done');
+  });
+});
+
+
+
+/**
+ * 回归测试：usage 锚点的有效性与压缩守卫的解除。
+ *
+ * 三处缺陷（对应 targets/COMPARISON-token计数与压缩阈值四家对比.md 第五节的借鉴清单）：
+ *   ① 锚点不校验请求信封——换模型后旧 usage 仍被当锚，而不同模型对同一份历史的
+ *      计费差几十个百分点，判据整体偏移且无任何信号；
+ *   ② 异常收尾（aborted / error）的 usage 可能只覆盖部分输入，拿它当锚会把基准拉低；
+ *   ③ 布尔饱和标记一置就是整个 run，占用回落后不会解除。
+ */
+describe('usage 锚点的有效性与守卫解除', () => {
+  /** 触发线 1700（2000 × 0.85），blockRatio 0.95。 */
+  const WIDE3 = { maxContextSize: 2000, triggerRatio: 0.85, blockRatio: 0.95, reservedTokens: 10 };
+  /**
+   * 合格长度的摘要。太短会被 compaction 的质量闸门拦下（实测 "摘要" 仅 2 token，
+   * 低于 9 token 门槛 → 重试 3 次后走兜底截断），那会让「摘要调用次数」这条断言失真。
+   */
+  const GOOD_SUMMARY = '交接摘要：'.padEnd(60, '要');
+  const fw = (): number => estimateTextTokens('sys') + estimateTextTokens(JSON.stringify(toAnthropicTools([])));
+
+  /** 30 条旧小消息（可压缩段）+ 6 条大体积近期消息（保留窗口），压完仍超 2000 阈值。 */
+  function longHistory(): StoredMessage[] {
+    const old = Array.from({ length: 30 }, (_, i) =>
+      i % 2 === 0
+        ? sm({ role: 'user', content: `旧消息${'o'.repeat(40)}` })
+        : sm({ role: 'assistant', content: [textBlock(`旧回复${'o'.repeat(40)}`)] }, 'assistant'),
+    );
+    const recent = Array.from({ length: 6 }, (_, i) =>
+      i % 2 === 0
+        ? sm({ role: 'user', content: `近期消息${'x'.repeat(1200)}` })
+        : sm({ role: 'assistant', content: [textBlock(`近期回复${'x'.repeat(1200)}`)] }, 'assistant'),
+    );
+    return [...old, ...recent];
+  }
+
+  /** 8 条短消息：纯估算远低于阈值，用来隔离「锚点是否被采信」这一个变量。 */
+  function shortHistory(): StoredMessage[] {
+    return Array.from({ length: 8 }, (_, i) =>
+      i % 2 === 0
+        ? sm({ role: 'user', content: `短消息${'a'.repeat(20)}` })
+        : sm({ role: 'assistant', content: [textBlock(`短回复${'b'.repeat(20)}`)] }, 'assistant'),
+    );
+  }
+
+  it('信封不匹配的锚点不被采信：跨模型的旧 usage 不参与判定', async () => {
+    const messages = shortHistory();
+    // 先确认纯估算确实在线下——否则这条测试证明不了任何事
+    expect(estimateTokens(messages) + fw()).toBeLessThan(1700);
+
+    const { provider, streamCalls } = makeFakeProvider([
+      { textChunks: ['答复'], finalContent: [textBlock('答复')] },
+    ]);
+
+    await collect(
+      runAgent({
+        ...baseOpts(provider, messages),
+        allowedTools: [],
+        compaction: WIDE3,
+        // 锚点按「上一个模型」测的 1900（越过 1700 触发线），信封指向别的模型
+        initialUsage: { total: 1900, measuredLength: messages.length, envelope: 'other-provider|other-model|999' },
+      }),
+    );
+
+    // 只有一次主会话调用、没有摘要调用 → 旧锚没被采信
+    expect(streamCalls()).toBe(1);
+  });
+
+  it('对照：同一份锚点、信封缺省时被采信并触发压缩', async () => {
+    // 与上一条成对：同一历史、同一锚点，只去掉 envelope（缺省视为匹配，兼容既有调用方）。
+    // 若这条也压不动，说明「不压缩」来自别的原因，上一条就证明不了信封校验生效。
+    const messages = shortHistory();
+
+    const { provider, streamParams } = makeFakeProvider([
+      { textChunks: [], finalContent: [textBlock(GOOD_SUMMARY)] },
+      { textChunks: ['答复'], finalContent: [textBlock('答复')] },
+    ]);
+
+    await collect(
+      runAgent({
+        ...baseOpts(provider, messages),
+        allowedTools: [],
+        compaction: WIDE3,
+        compactionModel: 'summary-model',
+        initialUsage: { total: 1900, measuredLength: messages.length },
+      }),
+    );
+
+    expect(streamParams().some((p) => p['model'] === 'summary-model')).toBe(true);
+  });
+
+  it('压不动只在当前 run 内生效：新 run 的同一份历史仍能压缩', async () => {
+    // 守卫状态随 runAgent 重建，所以「跨 run 残留失效」本就不可能——这条把它钉住，
+    // 防止将来把状态提到模块级时悄悄退化回「一次误判永久失效」。
+    const { provider, streamParams } = makeFakeProvider([
+      { textChunks: [], finalContent: [textBlock(GOOD_SUMMARY)] },
+      { textChunks: ['答复'], finalContent: [textBlock('答复')] },
+    ]);
+    const events = await collect(
+      runAgent({
+        ...baseOpts(provider, longHistory()),
+        allowedTools: [],
+        compaction: WIDE3,
+        compactionModel: 'summary-model',
+      }),
+    );
+    // 压完仍超线 → 提示压不动，且本 run 内只压这一次
+    const notices = events.filter((e) => e.type === 'notice') as { type: 'notice'; message: string }[];
+    expect(notices.some((n) => n.message.includes('无法进一步压缩'))).toBe(true);
+    expect(streamParams().filter((p) => p['model'] === 'summary-model')).toHaveLength(1);
+
+    // 新 run、同一份历史：必须能再次压缩
+    const again = makeFakeProvider([
+      { textChunks: [], finalContent: [textBlock(GOOD_SUMMARY)] },
+      { textChunks: ['答复'], finalContent: [textBlock('答复')] },
+    ]);
+    await collect(
+      runAgent({
+        ...baseOpts(again.provider, longHistory()),
+        allowedTools: [],
+        compaction: WIDE3,
+        compactionModel: 'summary-model',
+      }),
+    );
+    expect(again.streamParams().filter((p) => p['model'] === 'summary-model')).toHaveLength(1);
   });
 });
