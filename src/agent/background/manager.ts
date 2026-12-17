@@ -328,6 +328,12 @@ export class BackgroundManager {
   private readonly pendingStream: StreamEvent[] = [];
   /** 等待任务终态的 resolve 回调（waitFor 用，settle 时唤醒）。 */
   private readonly waiters = new Map<string, (task: BackgroundTask) => void>();
+  /**
+   * 已整体关停：此后 flush 一律不再产出事件。
+   * 单靠置空 onStreamFilter 不够——filter 为 undefined 的语义是「不过滤」，也就是照常入队，
+   * 所以 kill 触发的 onExit 强制 flush 仍会往 queue 里塞一条，跨会话回灌。
+   */
+  private closed = false;
 
   constructor(private readonly maxRunning: number = 10, options: BackgroundManagerOptions = {}) {
     this.options = options;
@@ -869,6 +875,11 @@ export class BackgroundManager {
       task.monitorTimer = undefined;
     }
     if (task.batcher === undefined) return;
+    // 关停后残余 flush（kill 触发的强制 flush、已排队的定时器）不再产出任何事件。
+    if (this.closed) {
+      task.batcher.flush(true); // 丢掉缓冲，别留内存
+      return;
+    }
     const body = task.batcher.flush(force);
     if (body === null) return;
     const description = task.monitorDescription ?? task.command;
@@ -1194,6 +1205,7 @@ export class BackgroundManager {
    * 每个任务也补清 onStop/proc/getPartialOutput/getPartialSnapshot，防 4GB OOM（终态后这些字段无读取方）。
    */
   shutdown(): void {
+    this.closed = true; // 必须最先置位：下面的 stop() 会触发 onExit → 强制 flush
     this.options.onSettle = undefined;
     this.options.onSettleEvent = undefined;
     // 流式两个回调同样置空：onStream 驱动宿主 UI，onStreamFilter 决定是否入投递队列。
