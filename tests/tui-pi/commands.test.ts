@@ -10,6 +10,7 @@
 import { describe, expect, it } from 'vitest';
 import { busyRoute, parseSlash } from '../../src/chat/commands.js';
 import { formatTaskList, notWiredText, NOT_WIRED } from '../../src/tui-pi/commandText.js';
+import { formatSessionId } from '../../src/tui-pi/commandText.js';
 import type { BackgroundTask } from '../../src/agent/background/manager.js';
 
 describe('parseSlash（pi 版分发依赖的语义）', () => {
@@ -149,8 +150,48 @@ describe('NOT_WIRED', () => {
       'provider',
       'reload',
       'history',
+      'id',
+      'cache',
     ]) {
       expect(NOT_WIRED.has(done), done).toBe(false);
     }
+  });
+});
+
+describe('formatSessionId', () => {
+  const base = { id: 'abc123def456', cwd: '/home/ke/proj' };
+
+  it('输出 id 与带 -C 的恢复命令', () => {
+    const text = formatSessionId(base);
+    expect(text).toContain('id：abc123def456');
+    // 必须带 -C：会话按 cwd 分桶，换目录恢复会静默新建空会话。
+    expect(text).toContain('step -C /home/ke/proj -r abc123def456');
+  });
+
+  it('优先显示自定义名，其次 title，都没有标未命名', () => {
+    expect(formatSessionId({ ...base, name: '重构压缩', title: '别的' })).toContain('会话：重构压缩');
+    expect(formatSessionId({ ...base, title: '自动标题' })).toContain('会话：自动标题');
+    expect(formatSessionId(base)).toContain('会话（未命名）');
+  });
+
+  it('空白名视为未设置（rename 清空后不应显示空标题）', () => {
+    expect(formatSessionId({ ...base, name: '   ', title: '兜底' })).toContain('会话：兜底');
+  });
+
+  it('路径含空格时加引号，否则粘到终端会被拆成两个参数', () => {
+    const text = formatSessionId({ ...base, cwd: '/home/ke/my proj' });
+    expect(text).toContain('step -C "/home/ke/my proj" -r abc123def456');
+  });
+
+  it('Windows 路径原样保留（反斜杠不转义）', () => {
+    const text = formatSessionId({ ...base, cwd: 'C:\\Users\\ke\\proj' });
+    expect(text).toContain('step -C C:\\Users\\ke\\proj -r abc123def456');
+  });
+
+  it('带谱系时附上来源 id', () => {
+    const forked = formatSessionId({ ...base, forkedFrom: 'parent001' });
+    expect(forked).toContain('分叉自：parent001');
+    const child = formatSessionId({ ...base, parentId: 'agent002' });
+    expect(child).toContain('父会话：agent002');
   });
 });

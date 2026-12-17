@@ -18,6 +18,7 @@ import {
   usageTotalTokens,
   type CompactionThresholds,
 } from './compaction/compact.js';
+import { judgeCacheMiss, type CachePrevTurn } from './cacheObserve.js';
 import { EmptyResponseError, buildCauseChain, isTransportAbortError } from '../provider/retry.js';
 import type { AgentEvent } from './events.js';
 import { type LoopHooks, resolveContinuation } from './hooks.js';
@@ -188,11 +189,15 @@ export interface RunAgentOptions {
    * 回合内边界就生效。只能由 UI 在 busy 时写入；数组就地 splice 清空。
    */
   steerQueue?: string[];
+  /** Host pause at the boundary before another model/tool iteration. */
+  shouldPauseAtBoundary?: () => boolean;
   /**
    * 事件日志写入钩（组合根注入）：循环内产生的非消息事件（context.apply_compaction、
    * background.notify_delivered）经它追加进 wire.jsonl。缺省 = 只走快照与消息日志通道。
    */
   onWireEvent?: (event: WireEvent) => void;
+  /** 任何压缩改写 messages 之前提交待持久化消息。 */
+  onBeforeCompaction?: () => void;
   /** Advisor 旁路审查配置。缺省 = 不启用 advisor。 */
   advisor?: import('./advisor/config.js').AdvisorConfig;
 }
@@ -369,6 +374,36 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
    * 系统性误差。指纹不匹配时按「无快照」处理，退回估算（估算虽粗，至少口径自洽）。
    */
   let lastUsage: UsageSnapshot | undefined = opts.initialUsage;
+  /**
+   * 上一轮请求的缓存观测信息，供本轮判定「这次没命中是不是缓存过期」。
+   *
+   * 与 `lastUsage` 分开存，因为两者关心的东西不同：`lastUsage` 关心「上下文占了多少」
+   * （给压缩预检当锚），这里关心「上一轮缓存命中了多少、什么时候发的、什么信封」。
+   * 合成一个结构会让两个消费方互相牵扯，改一边影响另一边。
+   *
+   * 跨 `runAgent` 调用会丢（本函数每次重建局部状态），于是用户每提交一条消息的
+   * 首回合都判成 `first-turn`。这个损失是可接受的：真正的 TTL 观测发生在一次
+   * 连续运行的多个回合之间，那正是缓存会被复用的场景；而「用户离开几小时后再回来」
+   * 本来就该算冷启动，判成 `first-turn` 与事实一致。
+   */
+  let prevCacheTurn: CachePrevTurn | undefined;
+  /** 自上一轮以来是否发生过压缩（压缩会重排历史，前缀全灭）。 */
+  let compactedSincePrevTurn = false;
+  /**
+   * 包装外部注入的 onWireEvent，在压缩事件经过时打标记。
+   *
+   * 为什么不直接在各压缩点写 `compactedSincePrevTurn = true`：压缩有多个入口
+   * （循环内自动压缩、溢出兜底、外部 applyCompaction），逐个加标记会漏掉未来新增的
+   * 入口，而漏掉的表现是「压缩后那轮被判成 expired」，让 TTL 样本被污染——这种
+   * 错误静默且只体现在统计结果里，很难发现。
+   *
+   * 压缩事件本身是唯一的汇聚点（`context.apply_compaction` 在所有压缩路径上都会落盘），
+   * 在这里拦截一次就覆盖全部入口。
+   */
+  const emitWireEvent = (event: WireEvent): void => {
+    if (event.type === 'context.apply_compaction') compactedSincePrevTurn = true;
+    opts.onWireEvent?.(event);
+  };
   /** 最后一轮的 stopReason（turn_done 出口带出，供子 agent 结构化终态）。 */
   let lastTurnStopReason: StopReason | undefined;
   /**
@@ -389,6 +424,20 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
     const toolSig = estimateTextTokens(JSON.stringify(toAnthropicTools(allowedTools)));
     return `${providerName ?? ''}|${model ?? ''}|${toolSig}`;
   })();
+  /**
+   * 缓存前缀指纹：判定「这次没命中是不是因为前缀变了」。
+   *
+   * 与 {@link usageEnvelope} 的关键区别是**含 system prompt**。那个指纹不含 system，
+   * 因为它的用途是「给压缩预检找锚」，system 变化不影响 token 量级、放进去反而会
+   * 让有效锚被频繁丢弃。但缓存前缀是逐字节匹配的：system 里多一个字符，从那里起
+   * 的缓存就全不匹配。所以判缓存必须把 system 算进去，两个指纹不能合并。
+   *
+   * 只取长度而不是全文，是为了避免每轮对大段 system 做哈希的开销——长度变化足以
+   * 捕捉绝大多数 system 改写（skill 激活、AGENTS.md 更新都会改变长度）。真正等长
+   * 但内容不同的情形会被误判为「未变化」，这类样本会落到 `expired` 归因里，
+   * 让 TTL 估计偏小。这是已知误差，比每轮哈希几十 KB 划算。
+   */
+  const cachePrefixEnvelope = `${usageEnvelope}|${system.length}`;
   /**
    * 取当前可用的 usage 快照：信封不匹配的一律视为不存在。
    *
@@ -501,6 +550,10 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
   const advisorGuard = advisorEnabled ? new EmissionGuard() : null;
 
   for (let iter = 0; iter < maxIterations; iter++) {
+    if (opts.shouldPauseAtBoundary?.()) {
+      yield { type: 'aborted' };
+      return;
+    }
     // step 边界注入：上一回合期间终态的后台任务通知在此 flush 进 messages，
     // 模型本回合即可见（多条同时终态时各自独立条目同批注入，不合成单条大消息）
     if (opts.injectBackgroundNotifications === true && ctx.background !== undefined) {
@@ -630,6 +683,7 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
 
       // blockRatio 命中或新的堆压力：强制阻塞压缩，不计入 maxCompactionPerTurn 限制
       if ((shouldBlock(preflightUsed, compaction) || compactForHeap) && compactAllowed) {
+        opts.onBeforeCompaction?.();
         const outcome = await maybeCompact(
           provider,
           messages,
@@ -671,6 +725,7 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
           yield { type: 'notice', message: t('loop.compactFailed') };
         }
       } else if (compactAllowed && shouldCompact(preflightUsed, compaction) && compactionCount < (compaction.maxCompactionPerTurn ?? Infinity)) {
+        opts.onBeforeCompaction?.();
         const outcome = await maybeCompact(
           provider,
           messages,
@@ -730,7 +785,7 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
         // 重试落盘：cause 若是 EmptyResponseError，带空响应诊断上下文（能看到是空响应触发的重试，
         // 及其 stop_reason/hadReasoning/token 比值）；否则只记通用 retry。
         const retryCtx = ev.cause instanceof EmptyResponseError ? ev.cause.context : undefined;
-        opts.onWireEvent?.({
+        emitWireEvent({
           type: 'turn.issue',
           ts: new Date().toISOString(),
           kind: retryCtx !== undefined ? 'empty' : 'retry',
@@ -753,7 +808,7 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
         // 标准 AbortError message 盖掉，事后无法区分「看门狗超时」「上游 5xx」「连接被重置」。
         // 这里把 error name 与 cause 链上的 name/message 一并落盘，任何错误类型都可归因。
         const causeChain = buildCauseChain(cause);
-        opts.onWireEvent?.({
+        emitWireEvent({
           type: 'turn.issue',
           ts: new Date().toISOString(),
           kind: emptyCtx !== undefined ? 'empty' : 'error',
@@ -797,9 +852,40 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
     // 两者比值就是预检的可信度，没有它就无法判断「预检为什么没触发」。
     if (outcome.usage !== undefined) {
       const u = outcome.usage;
-      opts.onWireEvent?.({
+      // 缓存观测：判定本轮未命中（若有）的归因，并留下供下一轮比对的快照。
+      // 放在落盘之前算，因为落盘字段要用判定结果；也放在 usage 快照更新之前，
+      // 因为判定要比的是「上一轮」而非本轮刚写进去的值。
+      const nowMs = Date.now();
+      const cacheVerdict = judgeCacheMiss(
+        {
+          atMs: nowMs,
+          model: model ?? '',
+          provider: providerName ?? '',
+          cacheRead: u.cache_read_input_tokens ?? 0,
+          cacheCreation: u.cache_creation_input_tokens ?? undefined,
+          input: u.input_tokens ?? 0,
+          total: usageTotalTokens(u),
+          envelope: cachePrefixEnvelope,
+          compactedSincePrev: compactedSincePrevTurn,
+        },
+        prevCacheTurn,
+      );
+      // 更新快照：本轮成为下一轮的「上一轮」。即使本轮判定为 hit 也要更新，
+      // 否则下一轮会拿两轮前的数据比对，retentionRatio 失去意义。
+      prevCacheTurn = {
+        atMs: nowMs,
+        model: model ?? '',
+        provider: providerName ?? '',
+        cacheRead: u.cache_read_input_tokens ?? 0,
+        cacheCreation: u.cache_creation_input_tokens ?? undefined,
+        total: usageTotalTokens(u),
+        envelope: cachePrefixEnvelope,
+      };
+      compactedSincePrevTurn = false;
+
+      emitWireEvent({
         type: 'model.usage',
-        ts: new Date().toISOString(),
+        ts: new Date(nowMs).toISOString(),
         ...(model !== undefined ? { model } : {}),
         totalTokens: usageTotalTokens(u),
         billedTokens: billedTokens(u),
@@ -815,16 +901,27 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
         frameworkTokens,
         measuredLength: lenBefore,
         stopReason: outcome.stopReason,
+        cacheMissReason: cacheVerdict.reason,
+        ...(cacheVerdict.gapSeconds !== undefined ? { cacheGapSeconds: cacheVerdict.gapSeconds } : {}),
+        ...(cacheVerdict.retentionRatio !== undefined
+          ? { cacheRetentionRatio: cacheVerdict.retentionRatio }
+          : {}),
+        ...(cacheVerdict.coverage !== undefined ? { cacheCoverage: cacheVerdict.coverage } : {}),
       });
-      // Prompt cache 过期提示：input 较大但 cache_read 为 0 → 缓存冷启动
-      if (
-        u.cache_read_input_tokens === 0 &&
-        (u.input_tokens ?? 0) > 5000 &&
-        u.cache_creation_input_tokens !== undefined
-      ) {
+      // 缓存冷启动提示：只在「真的过期」时提示。
+      //
+      // 旧实现只判 `cacheRead === 0 && input > 5000`，会把模型切换、压缩、历史缩短
+      // 全都报成「缓存过期」，用户看到提示也无从判断该怎么办。现在只在归因为
+      // `expired` 时提示，并在文案里带上间隔——这样用户能立刻知道「是离开太久」
+      // 还是「同一轮连续跑也这样」，后者才是需要查的异常。
+      if (cacheVerdict.reason === 'expired') {
+        const gapText =
+          cacheVerdict.gapSeconds !== undefined
+            ? `${Math.round(cacheVerdict.gapSeconds)} 秒`
+            : '一段时间';
         yield {
           type: 'notice',
-          message: '提示：本次请求未命中 prompt cache（缓存冷启动）。后续请求将逐步建立缓存。',
+          message: t('loop.cacheExpired', { gap: gapText }),
         };
       }
     }
@@ -850,7 +947,7 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
         // 还是中断发生在哪个阶段。catch(e) 的点有 errorName/causeChain，纯信号检查点只有 abortSource。
         // 两者有其一即落盘；控制流与注入消息不变。
         if (outcome.errorName !== undefined || outcome.abortSource !== undefined) {
-          opts.onWireEvent?.({
+          emitWireEvent({
             type: 'turn.issue',
             ts: new Date().toISOString(),
             kind: 'aborted',
@@ -875,6 +972,7 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
           return;
         }
         overflowRetries++;
+        opts.onBeforeCompaction?.();
         // 递进收缩：第 N 次重试用更狠的参数，避免三次重试跑同一套（压不下去还烧三次摘要调用）
         const ratio = OVERFLOW_SHRINK_RATIOS[Math.min(overflowRetries - 1, OVERFLOW_SHRINK_RATIOS.length - 1)]!;
         const keepRecent = Math.max(2, Math.floor(KEEP_RECENT * ratio));
@@ -935,7 +1033,7 @@ export async function* runAgent(opts: RunAgentOptions): AsyncGenerator<AgentEven
           return;
         }
         // 溢出保命压缩同样落 apply_compaction 事件（与循环内压缩同一事实源口径）
-        opts.onWireEvent?.({ type: 'context.apply_compaction', ts: new Date().toISOString(), messages: [...messages] });
+        emitWireEvent({ type: 'context.apply_compaction', ts: new Date().toISOString(), messages: [...messages] });
         // 历史已重写，旧快照的 measuredLength 指向压缩前长度，直接用会让下一轮预检
         // 漏算压缩后新增的消息。按折算口径重建快照（见 scaledUsedAfterCompaction），
         // 饱和判检与状态栏刷新也改用折算值，与循环内压缩两条路径口径一致。

@@ -25,7 +25,8 @@ import type { ToolContext, ToolResult } from '../tools/types.js';
 import type { AgentEvent } from './events.js';
 import { type LoopHooks, resolveAuthorization, resolveFinalizeResult, resolvePreOutput } from './hooks.js';
 import { stored, type StoredMessage } from './message.js';
-import { capToolResult } from './toolResultLimit.js';
+import { capToolResult, DEFAULT_MAX_TOOL_RESULT_CHARS } from './toolResultLimit.js';
+import { spillSaverFromContext } from '../tools/spill.js';
 import { isToolRegistered } from '../tools/index.js';
 import { classifyToolFailure, buildToolFailurePrompt } from './toolErrorClassify.js';
 import { ToolScheduler } from './toolScheduler.js';
@@ -268,6 +269,13 @@ export async function* runTurn(
   opts: RunTurnOptions,
 ): AsyncGenerator<AgentEvent, TurnOutcome> {
   const { provider, system, tools, ctx, messages, hooks, signal, allowedTools, model, thinking, providerName } = opts;
+
+  /**
+   * 兜底层上限的溢出落盘适配器（见 tools/spill.ts）。按当前工具上下文构造一次，
+   * 本回合所有工具结果共用：spill 文件按会话隔离，适配器只负责把内容交出去。
+   * ctx 缺 cwd（理论上不会）时为 undefined，兜底层自动回退到中间截断。
+   */
+  const spillSaver = spillSaverFromContext(ctx);
 
   /**
    * 中断时已产出的思考累积。跨 attempt 保留：重试路径（降档 / think-only 恢复）同样可能被 Esc 打断，
@@ -839,6 +847,7 @@ export async function* runTurn(
             p.tu.name === 'spawn_agent' && ctx.runSubagent !== undefined
               ? { ...ctx, runSubagent: (req) => ctx.runSubagent!({ ...req, id: p.tu.id }) }
               : { ...ctx };
+          taskCtx.toolCallId = p.tu.id;
           let nestedSeq = 0;
           taskCtx.executeNestedTool = async (name, input): Promise<ToolResult> => {
             if (allowedTools !== undefined && !allowedTools.has(name)) {
@@ -867,7 +876,8 @@ export async function* runTurn(
           }
           // 兜底长度上限：这一处赋值同时决定 tool_end 事件（→ items）与 makeToolResult（→ history），
           // 单点拦截覆盖三处副本，且界面与模型看到的是同一份内容。放在 hook 之后：hook 先见全文。
-          p.result = capToolResult(result);
+          // 超限时优先溢出落盘（完整内容可经 read_file/grep 取回），落盘不可用才中间截断。
+          p.result = capToolResult(result, DEFAULT_MAX_TOOL_RESULT_CHARS, spillSaver, p.tu.name);
         } catch (e) {
           // tool 执行异常：按失败原因分类，生成针对性提示（诊断+归因+动作），
           // 替代此前的通用「执行异常：{message}」。分类依据：errorCode > Error.code > stderr 模式。

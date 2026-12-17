@@ -125,6 +125,20 @@ export const SLASH_COMMANDS: SlashCommand[] = [
       ].filter((c) => q === '' || c.value.startsWith(q));
     },
   },
+  {
+    name: 'super',
+    aliases: ['superagent'],
+    describe: 'cmd.super',
+    getArgumentCompletions: (partial) => {
+      const q = partial.toLowerCase();
+      return [
+        { value: 'status', description: t('cmd.super.sub.status') },
+        { value: 'fleet', description: t('cmd.super.sub.fleet') },
+        { value: 'spawn', description: t('cmd.super.sub.spawn') },
+        { value: 'inspect', description: t('cmd.super.sub.inspect') },
+      ].filter((c) => q === '' || c.value.startsWith(q));
+    },
+  },
   { name: 'loop', aliases: ['cron'], describe: 'cmd.loop' },
   { name: 'fork', describe: 'cmd.fork' },
   { name: 'new', describe: 'cmd.new' },
@@ -158,9 +172,11 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'dream', describe: 'cmd.dream' },
   { name: 'export-debug-zip', describe: 'cmd.export-debug-zip' },
   { name: 'usage', describe: 'cmd.usage' },
+  { name: 'cache', describe: 'cmd.cache' },
   { name: 'context', describe: 'cmd.context' },
   { name: 'heapdump', describe: 'cmd.heapdump' },
   { name: 'resume', aliases: ['sessions'], describe: 'cmd.resume' },
+  { name: 'id', describe: 'cmd.id' },
   { name: 'run', describe: 'cmd.run' },
   { name: 'rename', describe: 'cmd.rename' },
   { name: 'agents', describe: 'cmd.agents' },
@@ -208,6 +224,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     },
   },
   { name: 'tasks', describe: 'cmd.tasks' },
+  { name: 'heapdump', describe: 'cmd.heapdump' },
   { name: 'exit', aliases: ['quit', 'q'], describe: 'cmd.exit' },
 ];
 
@@ -219,7 +236,7 @@ export interface ParsedSlash {
 }
 
 /** busy 时可即时执行的只读/纯 UI 命令：不碰对话历史、会话本体、模型与权限等在途 turn 依赖的状态。 */
-const INSTANT_WHEN_BUSY: ReadonlySet<string> = new Set(['help', 'goal', 'team', 'handoff', 'loop', 'lang', 'mcp', 'plugin', 'tasks', 'usage', 'context', 'heapdump']);
+const INSTANT_WHEN_BUSY: ReadonlySet<string> = new Set(['help', 'goal', 'team', 'super', 'handoff', 'loop', 'lang', 'mcp', 'plugin', 'tasks', 'usage', 'context', 'heapdump']);
 
 /**
  * 双态命令：无参是只读查询（即时），带参是状态变更（排队）。
