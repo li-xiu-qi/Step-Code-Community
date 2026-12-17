@@ -322,6 +322,26 @@ describe('resolveStringArray（agents_paths / extra_skill_dirs）', () => {
   });
 });
 
+describe('skill 可见性配置', () => {
+  it('skill_direct 与 skill_routing_map 进入结果对象', () => {
+    mkdirSync(join(dir, '.step-code'), { recursive: true });
+    writeFileSync(
+      join(dir, '.step-code', 'config.toml'),
+      'skill_direct = ["a", "b"]\nskill_routing_map = "routing.json"\n',
+    );
+    const cfg = loadConfig(dir);
+    expect(cfg.skillDirect).toEqual(['a', 'b']);
+    expect(cfg.skillRoutingMap).toBe('routing.json');
+  });
+
+  it('空数组 skill_direct 视为未配置', () => {
+    mkdirSync(join(dir, '.step-code'), { recursive: true });
+    writeFileSync(join(dir, '.step-code', 'config.toml'), 'skill_direct = []\n');
+    const cfg = loadConfig(dir);
+    expect(cfg.skillDirect).toBeUndefined();
+  });
+});
+
 describe('resolveModels（[models.<别名>] 表）', () => {
   it('合法别名 → 已知字段进结果，未知字段忽略', () => {
     expect(

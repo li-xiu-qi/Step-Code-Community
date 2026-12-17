@@ -40,6 +40,8 @@ export const CONFIG_TOP_LEVEL_KEYS = [
   'media_keep_recent',
   'extra_skill_dirs',
   'disabled_skills',
+  'skill_direct',
+  'skill_routing_map',
   'disabled_tools',
   'enabled_tools',
   'skill_listing_budget',

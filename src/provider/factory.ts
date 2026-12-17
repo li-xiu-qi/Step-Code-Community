@@ -2,6 +2,7 @@ import {
   DEFAULT_THINKING_LEVEL,
   DEFAULT_THINKING_LEVELS,
   PROVIDER_PRESETS,
+  supportsThinkingEffort,
   type StepCodeConfig,
 } from '../config/config.js';
 import { t } from '../i18n.js';
@@ -68,7 +69,7 @@ export function createProvider(config: StepCodeConfig): ChatProvider {
   // 反推出 high），且属于「先把档位编码成数字、再猜回档位」的无谓损耗。
   // 现在档位名直达，数字只喂给真正需要它的那一条路径。
   const thinkingEnabled = config.thinking?.enabled === true;
-  const sendThinking = preset.sendThinking || thinkingEnabled;
+  const sendThinking = supportsThinkingEffort(config);
   const level = config.thinking?.defaultLevel ?? DEFAULT_THINKING_LEVEL;
   const thinking = thinkingEnabled
     ? { level, budgetTokens: (config.thinking?.levels ?? DEFAULT_THINKING_LEVELS)[level] }

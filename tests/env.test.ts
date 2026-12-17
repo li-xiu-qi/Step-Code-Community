@@ -85,8 +85,27 @@ describe('NODE_ENV 分流的加载结构约束', () => {
     expect(clearMarker).toBeLessThan(earlyReturn);
   });
 
-  it('package.json 的 dev 脚本走引导入口而非 cli.ts', () => {
-    // pnpm dev 若直接跑 cli.ts，开发者会撞上「两包一致走 dev」以外的分流组合，
+  it('re-exec 的堆参数只走 NODE_OPTIONS，不进 argv', () => {
+    // 2026-10-28 实测：SEA 二进制把 exe 后的所有标志当应用参数，Node 启动期参数
+    // 一个都不认。`step.exe --max-old-space-size=64 --version` 的堆上限纹丝不动
+    // （仍 4192MB）、退出码 0、零报错——完全静默失效。同一参数放进 NODE_OPTIONS
+    // 立刻生效。所以 argv 里出现 --max-old-space-size 就是回归。
+    const src = stripComments(read('src/main.ts'));
+    const spawnIdx = src.indexOf('cp.spawn(');
+    expect(spawnIdx).toBeGreaterThanOrEqual(0);
+    // 只看 spawn 实参那段，避免命中 forwarded 的过滤条件或注释里的说明
+    const spawnBlock = src.slice(spawnIdx, src.indexOf('stderrRec.attachStderrRecorder'));
+    expect(spawnBlock).not.toContain('--max-old-space-size');
+    expect(spawnBlock).not.toContain('--report-on-fatalerror');
+    expect(spawnBlock).not.toContain('--heapsnapshot-near-heap-limit');
+    expect(spawnBlock).not.toContain('--diagnostic-dir');
+    // 这些必须仍在 NODE_OPTIONS 通道里，否则 SEA 下堆永远不会变大
+    expect(src).toContain('heap.withHeapTarget(');
+    expect(src).toContain("'--report-on-fatalerror'");
+    expect(src).toContain("'--heapsnapshot-near-heap-limit=1'");
+  });
+
+  it('package.json 的 dev 脚本走引导入口而非 cli.ts', () => {    // pnpm dev 若直接跑 cli.ts，开发者会撞上「两包一致走 dev」以外的分流组合，
     // 且与分发形态的行为不一致。
     const pkg = JSON.parse(read('package.json')) as { scripts: Record<string, string> };
     expect(pkg.scripts['dev']).toContain('src/main.ts');

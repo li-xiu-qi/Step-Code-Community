@@ -411,6 +411,18 @@ export interface StepCodeConfig {
   extraSkillDirs?: string[];
   /** 按名排除的 skill 清单（config.toml disabled_skills）。合并完成后统一过滤，任何来源的同名 skill 都不加载；用于屏蔽不归你管的目录（团队共享 .agents/skills 等）里的个别 skill。 */
   disabledSkills?: string[];
+  /**
+   * system prompt 中直接展示的 skill 白名单（config.toml skill_direct）。缺省或空数组 = 展示全部。
+   * 名单外的 skill 仍保留在注册表里，可用 skill / skill_search 按名激活，只是不进入常驻清单。
+   * 数组顺序就是清单顺序，用于保持 prompt 前缀稳定。
+   */
+  skillDirect?: string[];
+  /**
+   * 路由清单文件（config.toml skill_routing_map）。指向 JSON，顶层 `direct` 为字符串数组或 `{name}` 对象数组。
+   * 未配置 skill_direct 时读取该文件；文件缺失或解析失败时回退到全部展示。
+   * 支持 `~` 与相对 cwd 的路径。
+   */
+  skillRoutingMap?: string;
   /** skill 清单注入 system prompt 的字符预算（config.toml skill_listing_budget）。缺省 8000；超预算先压缩描述再逐条截断。调高可让更多 skill 的名称和描述常驻 L1。 */
   skillListingBudget?: number;
   /**
@@ -584,6 +596,15 @@ export const THINKING_LEVEL_NAMES = ['low', 'medium', 'high'] as const;
 
 export type ThinkingLevelName = (typeof THINKING_LEVEL_NAMES)[number];
 
+/** Whether an explicit effort can be sent on the resolved model and channel. */
+export function supportsThinkingEffort(config: StepCodeConfig): boolean {
+  const preset = PROVIDER_PRESETS[config.provider];
+  if (!preset) return false;
+  if (preset.sendThinking || config.thinking?.enabled === true) return true;
+  const stepEndpoint = /^https:\/\/(?:[\w-]+\.)*stepfun\.com(?=\/|$)/i.test(config.baseUrl ?? '');
+  return stepEndpoint && /^step-(?:3\.7-flash|5-preview|5-ga-alpha-[bc])(?:-\d+)?$/.test(config.model);
+}
+
 /** 判定字符串是否为合法档位名。 */
 export function isThinkingLevelName(value: unknown): value is ThinkingLevelName {
   return typeof value === 'string' && (THINKING_LEVEL_NAMES as readonly string[]).includes(value);
@@ -669,6 +690,8 @@ interface TomlConfigShape {
   media_keep_recent?: unknown;
   extra_skill_dirs?: unknown;
   disabled_skills?: unknown;
+  skill_direct?: unknown;
+  skill_routing_map?: unknown;
   disabled_tools?: unknown;
   enabled_tools?: unknown;
   skill_listing_budget?: unknown;
@@ -1420,6 +1443,7 @@ export function resolveModelEntry(config: StepCodeConfig, name: string): StepCod
 export interface ConfigOverrides {
   provider?: string;
   model?: string;
+  resolveModelAlias?: boolean;
 }
 
 /**
@@ -1522,6 +1546,10 @@ export function loadConfig(
   if (extraSkillDirs !== undefined) cfg.extraSkillDirs = extraSkillDirs;
   const disabledSkills = resolveStringArray(toml.disabled_skills);
   if (disabledSkills !== undefined) cfg.disabledSkills = disabledSkills;
+  const skillDirect = resolveStringArray(toml.skill_direct);
+  if (skillDirect !== undefined) cfg.skillDirect = skillDirect;
+  const skillRoutingMap = asString(toml.skill_routing_map)?.trim();
+  if (skillRoutingMap !== undefined && skillRoutingMap !== '') cfg.skillRoutingMap = skillRoutingMap;
   const skillListingBudget = asNumber(toml.skill_listing_budget);
   if (skillListingBudget !== undefined && skillListingBudget > 0) cfg.skillListingBudget = Math.floor(skillListingBudget);
   // 权限模式默认值：未配置时键不进结果对象；非法值抛配置错误（安全相关，不静默吞）
@@ -1540,7 +1568,7 @@ export function loadConfig(
   const hooks = resolveHooks(toml.hooks);
   if (hooks !== undefined) cfg.hooks = hooks;
   // 最终 model 命中别名时展开一次（--model 别名 / env / toml 顶层 model 写别名均可工作）
-  const resolved = resolveModelEntry(cfg, cfg.model);
+  const resolved = overrides.resolveModelAlias === false ? null : resolveModelEntry(cfg, cfg.model);
   if (resolved !== null) {
     // 保留原始别名指针：App 侧需要知道用户选的是哪个别名（多别名指向同一真实 id 时消歧）
     resolved.modelAlias = cfg.model;

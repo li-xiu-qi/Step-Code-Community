@@ -142,8 +142,17 @@ describe('createProvider', () => {
     expect(internals.thinking?.budgetTokens).toBe(20000);
   });
 
-  it('stepfun 未配 [thinking] → sendThinking 保持 false，无 thinking 参数（既有行为不变）', () => {
+  it('stepfun 未配 [thinking]：思考型模型仍下发档位（sendThinking=true），但无自定义 thinking 参数', () => {
+    // step-3.7-flash 在阶跃端点上支持 reasoning_effort：不配 [thinking] 也必须发档位，
+    // 否则服务端默认跑 high（见 supportsThinkingEffort 与 DEFAULT_THINKING_LEVEL 的理据）。
     const p = createProvider(baseConfig());
+    const internals = p as unknown as { sendThinking: boolean; thinking?: unknown };
+    expect(internals.sendThinking).toBe(true);
+    expect(internals.thinking).toBeUndefined();
+  });
+
+  it('stepfun 未配 [thinking]：非思考型模型不发送档位（sendThinking=false）', () => {
+    const p = createProvider(baseConfig({ model: 'step-2-mini' }));
     const internals = p as unknown as { sendThinking: boolean; thinking?: unknown };
     expect(internals.sendThinking).toBe(false);
     expect(internals.thinking).toBeUndefined();
