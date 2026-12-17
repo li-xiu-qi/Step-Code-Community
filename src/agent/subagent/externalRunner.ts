@@ -192,6 +192,10 @@ async function disposeCodexChild(child: ChildProcess, graceMs: number): Promise<
   const deadline = Date.now() + Math.max(graceMs + 250, 8_000);
   const remaining = (): number => Math.max(1, deadline - Date.now());
   endStdin();
+  // stdin 关闭就是让孩子自己收尾的信号，但 SIGTERM 若在同一 tick 发出，孩子往往还没读到
+  // EOF 就被杀掉（POSIX 上尤其明显）——表现为「关了 stdin 却从没看到收尾」。给一个独立
+  // 小窗口观察它是否自行退出：这一步只是等 EOF 事件，成本固定，不占进程自身的宽限期。
+  if (await waitForChildClose(child, Math.min(500, Math.max(graceMs, 250)))) return true;
   if (process.platform === 'win32') await terminateWindowsTreeAndWait(child, remaining());
   else terminateProcTree(child, 'SIGTERM');
   if (await waitForChildClose(child, Math.min(3_000, remaining()))) return true;
