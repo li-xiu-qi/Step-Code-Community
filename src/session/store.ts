@@ -14,6 +14,7 @@ import {
   type WireEvent,
 } from '../agent/wirelog.js';
 import { AttachmentStore, isStepref } from './attachments.js';
+import { scheduleRetentionPrune } from './retention.js';
 
 /**
  * 子会话归属：决定用户能否直接向它输入。
@@ -209,6 +210,8 @@ export class SessionStore {
   private readonly fullSeen = new Map<string, Set<string>>();
   /** 事件日志条数缓存（key 同 fullSeen）：appendWire/loadWire 维护，save 写检查点游标时取用。 */
   private readonly wireCounts = new Map<string, number>();
+  /** 保留期清理每进程只调度一次：首次落盘成功后异步执行，避免启动期扫描拖慢首帧。 */
+  private retentionScheduled = false;
 
   constructor(baseDir?: string) {
     this.baseDir = baseDir ?? join(homedir(), '.step-code', 'sessions');
@@ -493,6 +496,12 @@ export class SessionStore {
     };
     writeAtomic(this.fileFor(session.cwd, session.id), JSON.stringify(toWrite, null, 2));
     this.updateIndexEntry(session.cwd, this.toIndexEntry(toWrite));
+    // 会话留档只增不减：首次落盘后异步清理超过保留期的旧会话（见 retention.ts）。
+    // 放在 save 而非构造器，是为了让「只读命令/测试进程」完全不触碰清理逻辑。
+    if (!this.retentionScheduled) {
+      this.retentionScheduled = true;
+      scheduleRetentionPrune(this.baseDir);
+    }
   }
 
   /** 按 id 载入。找不到返回 null。 */
