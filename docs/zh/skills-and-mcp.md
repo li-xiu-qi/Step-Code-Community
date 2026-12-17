@@ -63,6 +63,46 @@ disabled_skills = ["team-noisy-skill"]
 
 合并完成后统一过滤：项目级、用户级、追加目录、插件提供的同名 skill 都会被排除。典型场景是目录不归你管（团队仓库共享的 `.agents/skills/`），不能删文件，但想屏蔽个别技能。
 
+### 直接分发与路由清单
+
+`disabled_skills` 是“彻底不加载”。如果只是不想让某个 skill 常驻 system prompt，但仍希望模型能按需激活，用 `skill_direct` 或 `skill_routing_map`：
+
+```toml
+# ~/.step-code/config.toml：只让这 3 个 skill 进入常驻清单
+skill_direct = ["ai-output-guide", "pkm-hub", "dev-session"]
+```
+
+名单外的 skill 仍在注册表里，`skill` 和 `skill_search` 都能找到，只是不出现在每轮 system prompt 的清单里。数组顺序就是清单顺序，顺序稳定才能吃到 prompt 前缀缓存。
+
+如果名单由脚本生成，优先用路由清单文件：
+
+```toml
+skill_routing_map = "C:/path/to/skill-routing-map.json"
+```
+
+文件顶层 `direct` 支持两种写法：
+
+```json
+{ "direct": ["ai-output-guide", "pkm-hub"] }
+```
+
+```json
+{ "direct": [{ "name": "ai-output-guide", "tier": "L0" }, { "name": "pkm-hub", "tier": "L1" }] }
+```
+
+`skill_direct` 优先于 `skill_routing_map`。路由清单缺失或解析失败时回退到全部展示，不会因为一个坏文件让 skill 集体消失。这个机制适合“直接层少量常驻、其余按路由读取”的分层加载，不需要搬目录，也不需要把低频 skill 彻底禁用。
+
+路由清单还可以带 `routing` 表，表达“路由 skill → 直接子 skill”。子 skill 不进常驻清单；当模型激活某个路由 skill 时，`skill` 工具或 `/skill` 命令会把该路由的直接子清单注入到同一段技能正文里，子 skill 仍走懒加载。子节点本身也可以是路由，激活它时会再拿它自己那一层，因此支持任意层级的图谱式加载，不需要在常驻清单里铺开整棵树。
+
+```json
+{
+  "direct": ["ai-output-guide", "dev-session"],
+  "routing": { "dev-session": ["code-review", "dev-verification"] }
+}
+```
+
+子清单描述会截断到 160 字符，防止一次激活注入过多内容。`skill_routing_map` 用相对路径时按当前工作目录解析，跨 cwd 的场景建议写绝对路径。
+
 ### 内置技能
 
 `update-config` 随包内置（优先级最低，可被同名技能遮蔽，也可经 `disabled_skills` 排除）：内嵌 config.toml 的真实键表与「副本编辑 → 校验 → 备份 → 覆盖 → `/reload` 路由」变更协议，模型需要查看或修改配置时走它能拿到一手知识，不用猜键名。配套命令行校验入口 `step-code doctor config <路径>`。

@@ -59,9 +59,11 @@ MCP server 声明（`mcp.json`）与 `[[hooks]]` 同理，只读用户级一份�
 | `agents_md_max_bytes` | int | AGENTS.md 总量预算（UTF-8 字节），默认 32768；`0` 或负数 = 禁用加载；发生截断时启动会提示，见 [AGENTS.md 机制](./agents-md.md) |
 | `extra_skill_dirs` | string[] | 追加 skill 扫描目录，见[技能、插件与 MCP](./skills-and-mcp.md) |
 | `disabled_skills` | string[] | 按名排除 skill（任何来源生效），见[技能、插件与 MCP](./skills-and-mcp.md) |
+| `skill_direct` | string[] | system prompt 直接展示的 skill 白名单；名单外仍可用 `skill` / `skill_search` 激活，只是不进常驻清单。数组顺序即清单顺序，用于保持前缀缓存稳定 |
+| `skill_routing_map` | string | 路由清单 JSON 路径，顶层 `direct` 为字符串数组或 `{name}` 对象数组；未配置 `skill_direct` 时读取。可选 `routing` 表表达“路由 skill → 直接子 skill”，激活路由时注入子技能块。文件缺失或解析失败回退到全部展示。支持 `~` 与相对 cwd 路径 |
 | `media_keep_recent` | int | 媒体降级时保留的最近图片张数，默认 10；`0` = 全部换占位。触发 413/400 图片超限时，只把更旧的图换成占位文本、保留最近 N 张重试，避免「全剥光、模型变瞎」。全通道生效；`[models.*]` 下可按别名覆盖，见[媒体降级](#媒体降级) |
 
-字符串字段的空串等同未配置；数字字段填非数字（含 `NaN` / 无穷）时该字段视为未配置、落默认值。三个字符串数组字段（`agents_paths` / `extra_skill_dirs` / `disabled_skills`）要求**整体合法**：非数组、空数组，或其中任一元素不是非空字符串时，整个字段被丢弃而不是逐项过滤。路径类字段支持 `~` 展开与相对当前工作目录的写法。
+字符串字段的空串等同未配置；数字字段填非数字（含 `NaN` / 无穷）时该字段视为未配置、落默认值。字符串数组字段（`agents_paths` / `extra_skill_dirs` / `disabled_skills` / `skill_direct`）要求**整体合法**：非数组、空数组，或其中任一元素不是非空字符串时，整个字段被丢弃而不是逐项过滤。路径类字段支持 `~` 展开与相对当前工作目录的写法。
 
 顶层 `provider` / `base_url` / `model` 是「单模型」的最简写法。API key **不在顶层配置**，key 只能配在下面的 `[providers.<id>]` 渠道或 `[models.<别名>]` 上，或用环境变量提供。要登记多个模型、多个渠道并在运行时切换，用 `[providers]` + `[models]` 两张表。
 
@@ -589,6 +591,7 @@ timeout = 30                                 # 秒，可选，默认 30，硬顶
 | `STEP_CODE_PROVIDER` | 服务商，优先级高于 config.toml、低于 `--provider` |
 | `STEP_CODE_BASE_URL` | API 地址，优先级高于 config.toml |
 | `STEP_CODE_MODEL` | 模型名或 `[models]` 别名，优先级高于 config.toml、低于 `--model` |
+| `STEP_CODE_TOOL_OUTPUT_DIR` | 工具溢出、diff 与 spill 产物的共同根目录；相对路径按工作目录解析。未设置时使用 `~/.step-code/projects/<工作目录哈希>/`，已有项目 `.step-code/tool-output/` 或 `.step-code/spill/` 时沿用项目内目录 |
 | `STEP_CODE_DEBUG` | 设为 `1` 把运行日志级别从 info 放宽到 debug（日志写 `~/.step-code/logs/step-code.log`；`-p` 非交互模式下 debug 日志同时进 stderr） |
 | `STEP_SHELL_PATH` | Windows 专用：`bash` 工具的解释器绝对路径，用于 Git Bash 装在非标准路径的情况，优先于自动探测 |
 | `STEP_DEBUG_RENDER` | 设为 `1` 开启动态帧渲染预算诊断：触发降级（`DEGRADED`）或帧高触线（`DANGER`）时追加写 `%TEMP%/step-code-render-debug.log`，用于排查渲染/滚动问题 |
@@ -615,6 +618,7 @@ timeout = 30                                 # 秒，可选，默认 30，硬顶
 | `sessions/<工作目录键>/attachments/` | 图片附件按内容寻址落盘（文件名为 sha256），会话里只留引用指针 |
 | `sessions/cron/<工作目录键>/` | 定时任务持久化，按工作目录分桶、每任务一 JSON，见[子 agent 与自动化](./agents.md) |
 | `input-history/` | 输入历史，按工作目录隔离 |
+| `projects/<工作目录哈希>/tool-output/` 与 `spill/` | bash 输出、编辑 diff 与超长工具结果；默认不写入工作目录，可通过 `STEP_CODE_TOOL_OUTPUT_DIR` 覆盖 |
 | `debug-<会话 id>-<时间戳>.zip` | `/export-debug-zip` 导出的调试包（脱敏后的会话、配置、日志与环境元数据） |
 
 ## 校验：`step-code doctor config`

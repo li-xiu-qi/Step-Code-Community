@@ -65,9 +65,11 @@ MCP server declarations (`mcp.json`) and `[[hooks]]` follow the same rule: only 
 | `agents_md_max_bytes` | int | Total AGENTS.md budget in UTF-8 bytes, default 32768; `0` or a negative value disables loading. Startup warns when truncation occurs; see [How AGENTS.md works](./agents-md.md) |
 | `extra_skill_dirs` | string[] | Additional skill scan directories; see [Skills, plugins, and MCP](./skills-and-mcp.md) |
 | `disabled_skills` | string[] | Excludes skills by name (from any source); see [Skills, plugins, and MCP](./skills-and-mcp.md) |
+| `skill_direct` | string[] | Allowlist of skills shown directly in the system prompt; skills outside it remain activatable via `skill` / `skill_search`, they just do not enter the resident listing. Array order is listing order, which keeps the prompt prefix stable |
+| `skill_routing_map` | string | Path to a routing JSON file whose top-level `direct` is an array of names or `{name}` objects. Read when `skill_direct` is unset; an optional `routing` table maps a router skill to its direct children and injects that child block when the router is activated. A missing or invalid file falls back to showing all skills. Supports `~` and paths relative to cwd |
 | `media_keep_recent` | int | How many recent images media degradation keeps, default 10; `0` = replace all with placeholders. On a 413/400 image-limit rejection, only the older images become placeholder text and the most recent N are kept before retrying, so the model is not left blind. Effective on all providers; per-alias override under `[models.*]`, see [Media degradation](#media-degradation) |
 
-An empty string in a string field is equivalent to leaving it unset; a non-numeric value in a numeric field (including `NaN` and infinity) makes the field count as unset and fall back to its default. The three string-array fields (`agents_paths` / `extra_skill_dirs` / `disabled_skills`) must be **valid as a whole**: if the value is not an array, is an empty array, or contains any element that is not a non-empty string, the entire field is discarded rather than filtered element by element. Path fields support `~` expansion and paths relative to the current working directory.
+An empty string in a string field is equivalent to leaving it unset; a non-numeric value in a numeric field (including `NaN` and infinity) makes the field count as unset and fall back to its default. String-array fields (`agents_paths` / `extra_skill_dirs` / `disabled_skills` / `skill_direct`) must be **valid as a whole**: if the value is not an array, is an empty array, or contains any element that is not a non-empty string, the entire field is discarded rather than filtered element by element. Path fields support `~` expansion and paths relative to the current working directory.
 
 The top-level `provider` / `base_url` / `model` are the minimal form for a single model. The API key is **not** a top-level config item: a key can only be set on a `[providers.<id>]` provider or a `[models.<alias>]` alias, or supplied through an environment variable. To register multiple models and multiple providers and switch between them at runtime, use the `[providers]` and `[models]` tables.
 
@@ -581,6 +583,7 @@ Only user-level global configuration is supported (`~/.step-code/config.toml`), 
 | `STEP_CODE_PROVIDER` | Provider; higher priority than config.toml, lower than `--provider` |
 | `STEP_CODE_BASE_URL` | API address; higher priority than config.toml |
 | `STEP_CODE_MODEL` | Model name or a `[models]` alias; higher priority than config.toml, lower than `--model` |
+| `STEP_CODE_TOOL_OUTPUT_DIR` | Common root for tool overflow, edit diff, and spill artifacts; relative paths resolve from the working directory. When unset, files go under `~/.step-code/projects/<working-directory-hash>/`, unless an existing project `.step-code/tool-output/` or `.step-code/spill/` opts into project-local storage |
 | `STEP_CODE_DEBUG` | Set to `1` to relax the runtime log level from info to debug (logs are written to `~/.step-code/logs/step-code.log`; in non-interactive `-p` mode, debug logs also go to stderr) |
 | `STEP_SHELL_PATH` | Windows only: the absolute path to the interpreter for the `bash` tool, for cases where Git Bash is installed in a non-standard location. Takes priority over auto-detection |
 | `STEP_DEBUG_RENDER` | Set to `1` to enable dynamic frame render budget diagnostics: when a downgrade (`DEGRADED`) or a frame-height threshold hit (`DANGER`) occurs, an entry is appended to `%TEMP%/step-code-render-debug.log`, for debugging rendering and scrolling problems |
@@ -607,6 +610,7 @@ What lives under `~/.step-code/`:
 | `sessions/<working-directory key>/attachments/` | Image attachments stored content-addressed (the filename is the sha256), with only a reference pointer left in the session |
 | `sessions/cron/<working-directory key>/` | Cron task persistence, bucketed by working directory with one JSON per task; see [Sub-agents and automation](./agents.md) |
 | `input-history/` | Input history, isolated per working directory |
+| `projects/<working-directory-hash>/tool-output/` and `spill/` | Bash output, edit diffs, and oversized tool results; kept outside the working directory by default and overrideable with `STEP_CODE_TOOL_OUTPUT_DIR` |
 | `debug-<session id>-<timestamp>.zip` | The debug bundle exported by `/export-debug-zip` (redacted session, configuration, logs, and environment metadata) |
 
 ## Validation: `step-code doctor config`

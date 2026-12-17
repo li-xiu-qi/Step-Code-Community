@@ -47,10 +47,13 @@ pi-tui 终端界面：顶部欢迎框，中间是会话流（你的输入、模�
 | `/context` | 显示当前上下文窗口 token 分解：system prompt / tools / messages 各占多少，分段展示 prefix/skills/AGENTS.md/memory 等组件；messages 行下按 user inputs / tool results / assistant answers / reasoning / tool calls / injected context 分子项，有图片时给出图片数与估算 token。StepFun 端点（`api.stepfun.com` / `api.stepfun.ai`）走平台 tokenizer 精确计数；OpenAI 家族模型（`gpt-*` / `chatgpt-*` / `o1|o3|o4*`，openai 协议）回退 `gpt-tokenizer` 本地近似并明确标注非平台精确计数；其它渠道回退本地结构估算。并给出压缩预留与预留后可用量；只读，不发起模型回合 |
 | `/review [--since <时间>] [--commit <hash>] [目录]` | 代码审查，不修改文件。无参审查 `git diff HEAD`；`--since`/`--commit` 指定范围；末尾跟目录限定审查范围。内置规则 + `.step-code/review/rules/*.md` 项目规则叠加。详细见[命令体系](./commands.md#review-命令) |
 | `/usage [--all] [-d\|-w\|-m] [数量]` | 按模型分组展示本会话的 token 用量与缓存命中率；`--all` 汇总本工作目录全部会话（含无快照的崩溃残留会话）；`-d` / `-w` / `-m` 按日 / 周 / 月汇总全部会话的时间分布（每行一个时间段，带轮次、总量、占比与横条），可跟数字指定回看量（如 `-m 6` 看 6 个月），缺省 14 天 / 8 周 / 2 个月。时间按本机日历切分，周从周一起算；token 到十亿自动换算为 B。时间统计走增量缓存：首次建立索引需十几秒（有提示），之后即时。只读，忙碌时也可即时执行。按模型的主表之外，凡统计窗口内有子 agent 往返，另附一张子 agent 附表：按子会话持久 id 分组列出轮次、计费量、总量与用过的模型（id 截断到 8 位，可在 subagents/ 目录下定位对应快照）；子会话的计费总量同时随快照落盘（`tokensUsed` 字段），交互式跑完也能事后查询 |
+| `/cache [global]` | 反推各模型缓存能活多久：按间隔档（<1m / 5m / 10m / 30m / 1h / 2h）给出「缓存覆盖了上下文一半以上」的轮次占比、半衰点与未命中归因。与 `/usage` 互补——后者答「花了多少」，这里答「为什么某一轮全量重传了」。判存活用覆盖率（命中量/上下文总量）而非「命中几个 token」：前缀被截断到只剩开头一小段时仍算命中，但大部分上下文要重传，成本上等于没缓存。归因把「真过期」与换模型、压缩、信封变化、延续 miss 分开，只有前者算 TTL。间隔超 2 小时或短于 5 秒的样本不计入。需要升级后产生的新会话才有数据；`global` 参数提示改用命令行 `step cache global` 做跨桶统计 |
+| `/id` | 显示当前会话的 id 与可直接粘贴的恢复命令。恢复命令带 `-C <工作目录>`：会话按工作目录分桶存储（`~/.step-code/sessions/<sha1(cwd) 前 16 位>/<id>.json`），换目录执行 `step -r <id>` 会找不到并静默新建空会话。有自定义名时一并显示，从别的会话 fork 或派生的会附带来源 id |
 | `/resume [id]`（别名 `/sessions`） | 无参打开交互式会话选择器（只列主会话），带 id 直接恢复 |
 | `/lang [zh\|en]` | 无参显示当前语言，带参切换中英文界面并写回 `config.toml` 的 `language` |
 | `/memory [on\|off]` | 记忆观察池：无参列出当前观察（全局 + 项目两层，含索引用量与待修复文件）；`on`/`off` 开关并写回 `config.toml` 的 `[memory] enabled`。默认关闭；观察不直接生效，定期回顾确认后才晋升规范层 |
 | `/mcp` | 查看 MCP server 连接状态与工具数 |
+| `/super [status\|fleet\|spawn <任务>\|inspect <id>]` | 主控大盘：`status` 列出活跃 Worker 会话，`fleet` 看任务矩阵与 Spill 统计，`spawn` 把任务派到物理隔离的后台 Worker 会话，`inspect` 查指定 Worker 的里程碑与最新产物。Worker 结果回灌主控，不直接对用户说话 |
 | `/skill [名称] [参数]` | 无参打开交互式技能选择器（输入过滤，↑↓ 选择，Enter 激活，Esc 取消），带参手动激活 |
 | `/skill reload` | 强制重扫技能目录（会话中改动 SKILL.md 后即时生效；回合边界也会自动检测） |
 | `/reload` | 热重载 `config.toml` |
