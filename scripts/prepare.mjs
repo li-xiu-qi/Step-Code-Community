@@ -20,7 +20,7 @@
  * 所以在 pnpm 环境下重复执行本脚本也安全。
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -63,6 +63,15 @@ function applyPnpmPatches() {
     const pkgRel = `node_modules/${name}`;
     const patchPath = join(root, patchRel);
     if (!existsSync(join(root, pkgRel)) || !existsSync(patchPath)) continue;
+    // pnpm 装出来的依赖是指向 node_modules/.pnpm 的符号链接（Windows 上为目录联接），
+    // 而 git apply 不会穿过符号链接：无论正打还是 --reverse --check，都直接报
+    // 「affected file ... is beyond a symbolic link」并以非零退出。补丁由 pnpm 自己
+    // 在安装时打（目录名里带 patch 哈希），这里没有活可干，跳过即可。
+    // npm git 源安装的 node_modules 是实体目录，仍走下面的 git apply。
+    if (lstatSync(join(root, pkgRel)).isSymbolicLink()) {
+      console.log(`[prepare] 依赖由 pnpm 管理（符号链接），补丁已随安装应用: ${name}@${version}`);
+      continue;
+    }
     // 必须在仓根执行并 --directory 前置包路径：在包目录内跑 git apply 时，git 会把
     // 补丁路径按仓根相对解释，cwd 子目录外的路径被静默忽略、退出码仍是 0
     // （实测：补丁根本没打上却报成功，2026-10-07）。仓根相对路径在「是 git 仓」

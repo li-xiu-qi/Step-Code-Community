@@ -54,9 +54,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
       # ESM 入口的 SEA 需要 Node >= 25.7。构建脚本自带下载兜底，但让 runner 直接装够新的
       # 版本更快，也少一次网络往返。
       - name: Setup Node
@@ -93,9 +90,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
