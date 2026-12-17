@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { composeSystem, type SystemParts } from '../../src/chat/composeSystem.js';
+import { composeSessionContext, composeSystem, type SystemParts } from '../../src/chat/composeSystem.js';
 
 const base: SystemParts = {
   prefix: 'PREFIX',
@@ -9,6 +9,18 @@ const base: SystemParts = {
   memory: '',
   sessionContext: '',
 };
+
+describe('composeSessionContext 启动上下文合并', () => {
+  it('hook 与 plugin skill 都保留，且顺序不依赖异步完成先后', () => {
+    expect(composeSessionContext('HOOK', 'PLUGIN')).toBe('HOOK\n\nPLUGIN');
+  });
+
+  it('任一来源为空时不留多余空行', () => {
+    expect(composeSessionContext('', 'PLUGIN')).toBe('PLUGIN');
+    expect(composeSessionContext('HOOK', '')).toBe('HOOK');
+    expect(composeSessionContext('', '')).toBe('');
+  });
+});
 
 describe('composeSystem 段序与可选段', () => {
   it('只有必填段时不产生多余空行', () => {

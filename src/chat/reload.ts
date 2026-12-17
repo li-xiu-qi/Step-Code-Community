@@ -56,7 +56,7 @@ function diffScalar(
   else out.push({ kind: 'changed', path, oldText, newText, restart });
 }
 
-/** 字符串数组字段 diff（agents_paths / extra_skill_dirs / disabled_skills），按整体比较。 */
+/** 字符串数组字段 diff（agents_paths / extra_skill_dirs / disabled_skills / skill_direct），按整体比较。 */
 function diffStringArray(
   out: ConfigChange[],
   path: string,
@@ -134,6 +134,8 @@ export function diffConfig(oldCfg: StepCodeConfig, newCfg: StepCodeConfig): Conf
   diffStringArray(out, 'agents_paths', oldCfg.agentsPaths, newCfg.agentsPaths, { restart: true });
   diffStringArray(out, 'extra_skill_dirs', oldCfg.extraSkillDirs, newCfg.extraSkillDirs);
   diffStringArray(out, 'disabled_skills', oldCfg.disabledSkills, newCfg.disabledSkills);
+  diffStringArray(out, 'skill_direct', oldCfg.skillDirect, newCfg.skillDirect);
+  diffScalar(out, 'skill_routing_map', oldCfg.skillRoutingMap, newCfg.skillRoutingMap);
 
   diffTable(out, 'models', oldCfg.models, newCfg.models);
   diffTable(out, 'providers', oldCfg.providers, newCfg.providers);
