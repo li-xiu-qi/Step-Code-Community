@@ -66,11 +66,16 @@ describe('bash 前台执行', () => {
     expect(background.list()[0]?.status).toBe('failed');
   });
 
-  it('Esc 中断（abort）且有输出时：交出已收集输出并标注不完整', async () => {
+  // retry 2：本用例依赖「shell 启动 → echo 输出到达捕获缓冲 → abort」这条时序，
+  // Windows 下全量并行跑时子进程创建要几百毫秒，单跑稳定、并行偶发早于输出到达。
+  it('Esc 中断（abort）且有输出时：交出已收集输出并标注不完整', { retry: 2 }, async () => {
     // 中断路径原先只返回一句结论，被截断的输出完全没进结果——模型只知道命令没了，
     // 不知道该中断前跑出了什么。本用例守着「输出 + 状态后缀」都要在。
     const controller = new AbortController();
-    setTimeout(() => controller.abort(), 300);
+    // 1200ms 而非 300ms：Windows 下 shell 探测 + 子进程创建本身就占几百毫秒，
+    // 300ms 会在 `echo` 的输出到达捕获缓冲之前就 abort，用例变成「测中断时机」
+    // 而不是「测中断时保留已收集输出」。
+    setTimeout(() => controller.abort(), 1200);
     const r = await bashTool.execute(
       { command: 'echo partial-output; sleep 5', timeout: 60 },
       { cwd: process.cwd(), signal: controller.signal, background: new BackgroundManager() },
@@ -82,10 +87,12 @@ describe('bash 前台执行', () => {
 });
 
 describe('bash 前台超时自动转后台', () => {
-  it('超时后转后台：tool_result 非 error、任务入册、带部分输出', async () => {
+  it('超时后转后台：tool_result 非 error、任务入册、带部分输出', { retry: 2 }, async () => {
     const mgr = new BackgroundManager();
     const r = await bashTool.execute(
-      { command: 'echo before; sleep 5', timeout: 1 },
+      // timeout 2s 而非 1s：Windows 下 shell 启动 + echo 输出到达捕获缓冲可能超过 1s，
+      // 1s 会在输出产生前就超时，用例断言「带部分输出」必然落空。
+      { command: 'echo before; sleep 5', timeout: 2 },
       { cwd: process.cwd(), background: mgr },
     );
     expect(r.isError).toBe(false);
@@ -135,12 +142,12 @@ describe('bash 前台超时自动转后台', () => {
   it('超时即杀且有输出时：交出已收集输出并标注不完整', async () => {
     // 与中断路径对称：超时即杀原先也只返回一句结论，已收集的输出没进结果。
     const r = await bashTool.execute(
-      { command: 'echo partial-output; sleep 5', timeout: 1 },
+      { command: 'echo partial-output; sleep 5', timeout: 2 },
       { cwd: process.cwd() },
     );
     expect(r.isError).toBe(true);
     expect(r.content).toContain('partial-output');
-    expect(r.content).toContain('命令超时（1s）后被终止，以上输出不完整');
+    expect(r.content).toContain('命令超时（2s）后被终止，以上输出不完整');
   });
 
   it('请求超时超过 MAX_TIMEOUT 时会按上限执行并告知模型', async () => {
@@ -284,7 +291,7 @@ describe('bash 前台任务主动转后台（detach）', () => {
     expect(r.content).toContain('done');
   }, 10000);
 
-  it('& 起常驻进程后转后台：exit 触发即终态，不因管道被孙进程持有而挂起', async () => {
+  it('& 起常驻进程后转后台：exit 触发即终态，不因管道被孙进程持有而挂起', { retry: 2 }, async () => {
     // 回归点：2026-09-07 clipmate 启动场景（后台路径）。
     // bash 用 & 起了常驻进程，bash 退出后管道写端被孙进程持有，
     // close 事件不来导致后台任务永远不 settle。修复：exit 事件 + 排空窗口兜底。
@@ -315,14 +322,15 @@ describe('bash 前台任务主动转后台（detach）', () => {
   // 新实现是空闲 1000ms / 硬上限 5s 双闸，持续有输出就续等。
   it('bash 退出后孙进程仍在写输出：排空窗口续等，不因固定延时切掉尾部', async () => {
     // 孙进程明确活得比前台超时久：10 个 tick、间隔 250ms，总跨度 ~2.5s，
-    // timeout=1s 保证一定走「前台超时转后台」而不是闲机上的正常结束路径。
+    // timeout=2s 保证一定走「前台超时转后台」而不是闲机上的正常结束路径
+    // （Windows 下 shell 探测 + 子进程创建要几百毫秒，1s 会在 `echo launched` 之前就超时）。
     // 总跨度仍落在 5s 硬上限内，新旧实现的输出完整性在这里可区分。
     const mgr = new BackgroundManager(10, { onSettle: () => {} });
     const r = await bashTool.execute(
       {
         command:
           'for i in $(seq 1 10); do echo "tick-$i"; sleep 0.25; done & echo launched',
-        timeout: 1,
+        timeout: 2,
       },
       { cwd: process.cwd(), background: mgr },
     );

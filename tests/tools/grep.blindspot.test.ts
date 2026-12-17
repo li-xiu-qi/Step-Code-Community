@@ -127,26 +127,30 @@ describe('消不掉的盲区仍要如实报告', () => {
     expect(miss.content).toBe('[无匹配]');
   });
 
-  it('撞匹配数上限时说明盲区统计本身也不完整', async () => {
-    writeFileSync(join(dir, 'many.txt'), 'match line\n'.repeat(300));
+  it('撞匹配数收集上限时说明盲区统计本身也不完整', async () => {
+    // 2500 条匹配：越过内联上限（200）但会撞收集上限（2000），扫描就此停止
+    writeFileSync(join(dir, 'many.txt'), 'match line\n'.repeat(2_500));
 
     const r = await executeTool('grep', { pattern: 'match' }, ctx);
 
-    expect(r.content).toContain('结果已达上限');
+    // 完整清单落盘、内联只给前 200 条——不再是「到此为止、后面的匹配消失」
+    expect(r.content).toContain('完整内容已保存到');
+    expect(r.content).toContain('已达收集上限');
+    // 提前结束意味着盲区统计本身不完整，必须说出来
     expect(r.content).toContain('[搜索盲区]');
-    expect(r.content).toContain('提前结束');
-    expect(r.content).toContain('统计本身也不完整');
+    expect(r.content).toContain('扫描就此停止');
+    expect(r.content).toContain('统计同样不完整');
   });
 
-  it('撞上限时大文件的扫描也会提前停止（早停要真的停）', async () => {
-    // 单个大文件里全是匹配行：必须在收满 200 条后停止读取，而不是扫到文件尾
+  it('撞收集上限时大文件的扫描也会提前停止（早停要真的停）', async () => {
+    // 单个大文件里全是匹配行：收满 2000 条后必须停止读取，而不是扫到文件尾
     writeFileSync(join(dir, 'big-hits.txt'), `${'hit here\n'.repeat(200_000)}`);
 
     const t0 = Date.now();
     const r = await executeTool('grep', { pattern: 'hit' }, ctx);
     const ms = Date.now() - t0;
 
-    expect(r.content).toContain('结果已达上限');
+    expect(r.content).toContain('已达收集上限');
     // 文件约 1.7MB；早停生效时只需读前几十 KB。给足余量，只证伪「扫全文」这种量级差异
     expect(ms).toBeLessThan(2000);
   });

@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bashTool } from '../../src/tools/bash.js';
+import { getToolOutputDirs, isPathWithin, TOOL_OUTPUT_DIR_ENV } from '../../src/tools/toolOutputDir.js';
 
 /**
  * bash 输出上限的**端到端**接线验证（真起进程、真写盘）。
@@ -23,17 +24,30 @@ function bigOutputCmd(mb: number): string {
 }
 
 let cwd: string;
+let fakeHome: string;
+let previousTestHome: string | undefined;
+let previousOutputOverride: string | undefined;
 
 beforeEach(() => {
-  // 用临时目录当 cwd：溢出文件落在 <cwd>/.step-code/tool-output/，不能污染项目仓库
+  // 用临时 cwd 与 home：验证默认走集中目录，同时不写入真实用户目录。
   cwd = mkdtempSync(join(tmpdir(), 'sc-bashcap-'));
+  fakeHome = mkdtempSync(join(tmpdir(), 'sc-bashcap-home-'));
+  previousTestHome = process.env.STEP_CODE_TEST_HOME;
+  previousOutputOverride = process.env[TOOL_OUTPUT_DIR_ENV];
+  process.env.STEP_CODE_TEST_HOME = fakeHome;
+  delete process.env[TOOL_OUTPUT_DIR_ENV];
 });
 afterEach(() => {
   rmSync(cwd, { recursive: true, force: true });
+  rmSync(fakeHome, { recursive: true, force: true });
+  if (previousTestHome === undefined) delete process.env.STEP_CODE_TEST_HOME;
+  else process.env.STEP_CODE_TEST_HOME = previousTestHome;
+  if (previousOutputOverride === undefined) delete process.env[TOOL_OUTPUT_DIR_ENV];
+  else process.env[TOOL_OUTPUT_DIR_ENV] = previousOutputOverride;
 });
 
 function overflowFiles(root: string): string[] {
-  const dir = join(root, '.step-code', 'tool-output');
+  const dir = getToolOutputDirs(root).toolOutput;
   if (!existsSync(dir)) return [];
   return readdirSync(dir).filter((n) => n.startsWith('bash-') && n.endsWith('.log'));
 }
@@ -49,9 +63,14 @@ describe('bash 输出收集上限', () => {
     expect(r.content).toContain('read_file'); // 必须给下一步
 
     // 文件真的存在，且体积接近命令的真实产出（≈12MB），不是内存里那 9MB
+    const savedPath = /完整输出已存到 (\S+)（/.exec(r.content)?.[1];
+    expect(savedPath).toBeTruthy();
+    expect(isPathWithin(cwd, savedPath!)).toBe(false); // 默认集中存储在 cwd 之外
+    expect(existsSync(join(cwd, '.step-code'))).toBe(false);
     const files = overflowFiles(cwd);
     expect(files.length).toBe(1);
-    const bytes = statSync(join(cwd, '.step-code', 'tool-output', files[0]!)).size;
+    expect(savedPath).toBe(join(getToolOutputDirs(cwd).toolOutput, files[0]!));
+    const bytes = statSync(savedPath!).size;
     expect(bytes).toBeGreaterThan(11 * 1024 * 1024);
   }, 180000);
 

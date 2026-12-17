@@ -1,4 +1,5 @@
 import type { ToolResult } from '../tools/types.js';
+import { formatSpillNotice, hasSpillNotice, retainHeadTail, SPILL_MID_MARKER, type SpillSaver } from '../tools/spill.js';
 
 /**
  * 工具结果的统一长度上限（兜底层）。
@@ -23,10 +24,31 @@ import type { ToolResult } from '../tools/types.js';
  * 400k 字符 ≈ 800KB（UTF-16），是 web_extract `MAX_INLINE_CHARS`（200k）的两倍。兜底层设宽一档，
  * 保证正常路径由各工具的语义化上限决定行为（它们能给出针对性的恢复提示），本层只拦真正异常的
  * 体量，不干扰正常截断策略。
+ *
+ * ## 超限时的第三条路：溢出落盘
+ *
+ * 中间截断保住了头尾，但被挖掉的中段不可恢复——模型若正需要那一行，只能让调用方重跑。
+ * 传入 spill 适配器后，超限结果先尝试完整落盘（见 `tools/spill.ts`），内联换成头尾预览加
+ * 一条定位符通知，取回成本从「重跑」降为「读一个文件」。落盘不可用或结果已带通知时
+ * 回退到中间截断，两条路的切换对调用方透明。
  */
 
 /** 工具结果文本的兜底上限（字符数）。`0` 表示不限制。 */
 export const DEFAULT_MAX_TOOL_RESULT_CHARS = 400_000;
+
+/**
+ * spill 成功时的内联预览预算：头 6000 + 尾 2000 字符。
+ *
+ * 为什么比兜底上限（400k）小一个数量级：完整内容已经落盘、一条通知之遥，
+ * 预览的职责只是让模型判断「要不要取回、取回什么」，不需要把可恢复的内容
+ * 整份摊在上下文里。工具返回是对话历史的主要增长源，这一档就是把增长源
+ * 从「全量内联」改成「定位符内联」。
+ *
+ * 兜底上限本身比预览预算还小时（有人把上限配得很紧）不走 spill：那时的痛点
+ * 是上限太紧而不是内容不可恢复，落盘只添一次磁盘写入，不解决任何问题。
+ */
+export const SPILL_PREVIEW_HEAD_CHARS = 6_000;
+export const SPILL_PREVIEW_TAIL_CHARS = 2_000;
 
 /** 头部保留占比：头 60% / 尾 40%——头部的结构信息通常比尾部密度低，多留一些。 */
 const HEAD_RATIO = 0.6;
@@ -54,9 +76,33 @@ export function truncateMiddle(text: string, maxChars: number): string {
 /**
  * 对工具结果施加兜底上限。未超限时返回原对象（同一引用），超限时返回替换了 `content` 的浅拷贝。
  *
+ * 传入 `spill` 时优先走溢出落盘：完整内容写盘，内联只留头尾预览 + 定位符通知，
+ * 模型用 read_file 分页或 grep 检索把内容取回。落盘失败（只读工作目录、磁盘满等）
+ * 或结果已带 spill 通知（不二次落盘）时，回退到原有的中间截断——行为与没有落盘
+ * 能力时完全一致。`toolName` 只进 spill 文件名，便于人与模型识别内容来源。
+ *
  * 只处理 `content` 文本：`images` 有自己的字节预算（readMedia 侧），`cause` 是内部元数据不进 wire。
  */
-export function capToolResult(result: ToolResult, maxChars: number = DEFAULT_MAX_TOOL_RESULT_CHARS): ToolResult {
+export function capToolResult(
+  result: ToolResult,
+  maxChars: number = DEFAULT_MAX_TOOL_RESULT_CHARS,
+  spill?: SpillSaver,
+  toolName?: string,
+): ToolResult {
   if (maxChars <= 0 || result.content.length <= maxChars) return result;
+  const spillBudget = SPILL_PREVIEW_HEAD_CHARS + SPILL_PREVIEW_TAIL_CHARS;
+  if (spill !== undefined && maxChars > spillBudget && !hasSpillNotice(result.content)) {
+    const ref = spill.save(result.content, { tool: toolName ?? 'tool' });
+    if (ref !== null) {
+      const { head, tail, omittedChars } = retainHeadTail(
+        result.content,
+        SPILL_PREVIEW_HEAD_CHARS,
+        SPILL_PREVIEW_TAIL_CHARS,
+      );
+      const preview = tail === '' ? head : `${head}${SPILL_MID_MARKER}${tail}`;
+      const notice = formatSpillNotice(ref, { omitted: `约 ${String(omittedChars)} 字符` });
+      return { ...result, content: `${preview}\n\n${notice}` };
+    }
+  }
   return { ...result, content: truncateMiddle(result.content, maxChars) };
 }

@@ -4,16 +4,30 @@ import { z } from 'zod';
 import { resolvePath } from './fsutil.js';
 import { fail, ok, type ToolDef } from './types.js';
 import { looksBinaryByHead, scanLinesStreaming, MAX_LINE_BYTES } from './grepScan.js';
+import { createSpillStore, formatSpillNotice } from './spill.js';
+import { isPathWithin, isToolOutputPath } from './toolOutputDir.js';
 
 const schema = z.object({
   pattern: z.string().describe('要搜索的正则表达式（JavaScript 语法）。'),
-  path: z.string().optional().describe('搜索根目录，默认当前工作目录。'),
+  path: z.string().optional().describe('搜索根目录或单个文件路径，默认当前工作目录。'),
   ignore_case: z.boolean().optional().describe('是否忽略大小写。默认 false。'),
 });
 
 const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', '.next', 'build', '.cache']);
 const MAX_FILES = 3000;
+/** 内联上限：超过此数只把前 MAX_MATCHES 条给模型，其余走 spill 落盘。 */
 const MAX_MATCHES = 200;
+/**
+ * 收集上限：匹配数超过内联上限后继续扫描，最多收集这么多条写进 spill 文件。
+ *
+ * 这是把「匹配数上限」从**停止扫描**改为**停止内联**的代价换来的：旧实在这里 break，
+ * 匹配密集的搜索（在大仓库里搜一个常见符号）几十毫秒就返回，但 200 条之后的匹配彻底消失，
+ * 模型只能靠缩小 pattern 反复穷举。现在扫描继续到收集上限，完整结果落盘、按需取回。
+ *
+ * 扫描成本不会失控：遍历本身受 MAX_FILES 约束，且匹配稀少的搜索（最常见的情形）本来就要走完整棵树，
+ * 改动只把「匹配密集」的最坏成本抬到与「匹配稀少」的常见成本持平，换取结果完整可恢复。
+ */
+const MAX_MATCHES_SPILL = 2000;
 const MAX_FILE_BYTES = 512 * 1024;
 
 /**
@@ -30,8 +44,18 @@ const MAX_FILE_BYTES = 512 * 1024;
 interface Blind {
   /** 因权限等原因读取失败的文件数。 */
   unreadable: number;
-  /** 因撞 MAX_FILES / MAX_MATCHES 上限而提前结束（此时盲区统计本身也不完整）。 */
+  /**
+   * 撞上限提前结束，分两种，盲区提示必须分开说：
+   * - `stoppedEarly`：文件数上限 MAX_FILES，目录树没走完；
+   * - `hitCollectCap`：匹配数收集上限 MAX_MATCHES_SPILL，停止扫描。
+   *
+   * 匹配数超过**内联**上限 MAX_MATCHES 不算提前结束——那只是停止内联，扫描照走、
+   * 完整结果落盘（见 MAX_MATCHES_SPILL 与 spill.ts）。两种上限命中时，下面的盲区统计
+   * 本身也不完整：没走到的文件既没统计读取失败、也没统计超长行。
+   */
   stoppedEarly: boolean;
+  /** 撞匹配数收集上限 MAX_MATCHES_SPILL 提前结束。 */
+  hitCollectCap: boolean;
   /** 含超长单行、该行只有前 MAX_LINE_BYTES 参与匹配的文件（记真实行字节数）。 */
   longLines: { path: string; bytes: number }[];
 }
@@ -101,8 +125,15 @@ function renderBlind(blind: Blind, cwd: string): string {
 
   if (blind.stoppedEarly) {
     parts.push(
-      `搜索因触及上限提前结束（文件数上限 ${MAX_FILES} / 匹配数上限 ${MAX_MATCHES}），` +
-        `目录树未走完，因此上面的盲区统计本身也不完整。缩小 path 或收紧 pattern 再搜。`,
+      `搜索因触及文件数上限 ${MAX_FILES} 提前结束，目录树未走完，因此上面的盲区统计本身也不完整。` +
+        `缩小 path 再搜。`,
+    );
+  }
+
+  if (blind.hitCollectCap) {
+    parts.push(
+      `匹配数已达收集上限 ${MAX_MATCHES_SPILL} 条，扫描就此停止，落盘文件里也可能不是全部匹配，` +
+        `盲区统计同样不完整。要更全的结果就缩小 pattern 或分批搜。`,
     );
   }
 
@@ -114,15 +145,14 @@ export const grepTool: ToolDef<z.infer<typeof schema>> = {
   name: 'grep',
   description:
     '在目录下按正则搜索文件内容，返回 匹配行（path:line:内容）。自动忽略 node_modules/.git/dist。' +
-    '超长单行文件每行只取前 1MB，搜索盲区会在结果里标出。不能用此工具做精确存在性判断——结果里没有不代表目标不存在。',
+    '超长单行文件每行只取前 1MB，搜索盲区会在结果里标出。匹配数超过内联上限时完整结果落盘，按结果里的路径取回。' +
+    '不能用此工具做精确存在性判断——结果里没有不代表目标不存在。',
   schema,
   access: (input, ctx) => ({ kind: 'read', path: resolvePath(ctx.cwd, input.path ?? '.') }),
   async execute(input, ctx) {
     const root = resolvePath(ctx.cwd, input.path ?? '.');
-    // 搜索隔离：确保搜索范围不超出 cwd
-    const normalizedRoot = root.replace(/\\/g, '/');
-    const normalizedCwd = ctx.cwd.replace(/\\/g, '/');
-    if (!normalizedRoot.startsWith(normalizedCwd)) {
+    // 搜索范围限制在 cwd 内；工具自己落在用户级目录的 overflow/spill 文件也允许取回。
+    if (!isPathWithin(ctx.cwd, root) && !isToolOutputPath(ctx.cwd, root)) {
       return fail(`搜索范围超出了当前工作目录。请指定工作目录内的路径。`);
     }
     let re: RegExp;
@@ -132,24 +162,42 @@ export const grepTool: ToolDef<z.infer<typeof schema>> = {
       return fail(`无效的正则：${(e as Error).message}`);
     }
 
+    /**
+     * path 可以直接指向单个文件——spill 的取回指引就是让模型在落盘文件里搜关键行。
+     *
+     * 不支持的代价不是少一个功能：walk 只认目录，文件路径会让 readdirSync 抛异常，
+     * 而那个异常被 catch 吞掉，最终返回 [无匹配]——模型会把「路径用错」读成
+     * 「文件里没有」。同理，路径不存在也必须是明确报错，不能落进空结果：
+     * 空结果有两种解释，报错只有一种。
+     */
+    let rootStat;
+    try {
+      rootStat = statSync(root);
+    } catch {
+      return fail(`路径不存在或不可访问：${input.path ?? '.'}`);
+    }
+
     const results: string[] = [];
-    const blind: Blind = { unreadable: 0, stoppedEarly: false, longLines: [] };
+    const blind: Blind = { unreadable: 0, stoppedEarly: false, hitCollectCap: false, longLines: [] };
     let fileCount = 0;
-    for (const { path: file, size } of walk(root, 0)) {
-      if (++fileCount > MAX_FILES) {
-        blind.stoppedEarly = true;
-        break;
-      }
-      const rel = relative(ctx.cwd, file).replace(/\\/g, '/');
-      /**
-       * 收一条匹配。返回 false = 已达上限、停止扫描。
-       * 两条读取路径共用它，匹配与截断规则因此只有一份，不会分叉。
-       */
-      const take = (line: string, lineNo: number): boolean => {
+
+    /**
+     * 收一条匹配。返回 false = 已达收集上限、停止扫描。
+     * 两条读取路径与单文件路径共用它，匹配与截断规则因此只有一份，不会分叉。
+     * 上限用 MAX_MATCHES_SPILL 而非 MAX_MATCHES：超过内联数后要继续收集供落盘，
+     * 内联裁剪在扫描结束后做（见 execute 尾部）。
+     */
+    const take =
+      (rel: string) =>
+      (line: string, lineNo: number): boolean => {
         if (re.test(line)) results.push(`${rel}:${lineNo}:${line.slice(0, 300)}`);
-        return results.length < MAX_MATCHES;
+        return results.length < MAX_MATCHES_SPILL;
       };
 
+    /** 扫单个文件。体积决定全量读还是流式逐行，两条路径的匹配规则一致。 */
+    const scanFile = (file: string, size: number): void => {
+      const rel = relative(ctx.cwd, file).replace(/\\/g, '/');
+      const t = take(rel);
       if (size <= MAX_FILE_BYTES) {
         // 小文件：一次 syscall 读完更快，且二进制判定能看全文。绝大多数源码在此区间，
         // 保留这条路径是为了性能不退化。
@@ -158,29 +206,39 @@ export const grepTool: ToolDef<z.infer<typeof schema>> = {
           text = readFileSync(file, 'utf8');
         } catch {
           blind.unreadable += 1;
-          continue;
+          return;
         }
-        if (text.includes('\u0000')) continue; // 跳过二进制
+        if (text.includes('\u0000')) return; // 跳过二进制
         const lines = text.split('\n');
-        for (let i = 0; i < lines.length; i++) if (!take(lines[i]!, i + 1)) break;
+        for (let i = 0; i < lines.length; i++) if (!t(lines[i]!, i + 1)) return;
       } else {
         // 大文件：流式逐行，内存与文件大小解耦。逐行匹配使正则不可能跨行，
         // 因此按行切分与「全量读入再 split」语义等价（详见 grepScan.ts）。
         try {
-          if (looksBinaryByHead(file)) continue;
-          const stat = scanLinesStreaming(file, take);
+          if (looksBinaryByHead(file)) return;
+          const stat = scanLinesStreaming(file, t);
           if (stat.truncatedLineBytes > 0) {
             blind.longLines.push({ path: file, bytes: stat.truncatedLineBytes });
           }
         } catch {
           blind.unreadable += 1;
-          continue;
         }
       }
+    };
 
-      if (results.length >= MAX_MATCHES) {
-        blind.stoppedEarly = true;
-        break;
+    if (rootStat.isFile()) {
+      scanFile(root, rootStat.size);
+    } else {
+      for (const { path: file, size } of walk(root, 0)) {
+        if (++fileCount > MAX_FILES) {
+          blind.stoppedEarly = true;
+          break;
+        }
+        scanFile(file, size);
+        if (results.length >= MAX_MATCHES_SPILL) {
+          blind.hitCollectCap = true;
+          break;
+        }
       }
     }
 
@@ -190,10 +248,35 @@ export const grepTool: ToolDef<z.infer<typeof schema>> = {
       // 空结果**必须**带上盲区：否则「没搜到」会被直接当成「不存在」。
       return ok(notice === '' ? '[无匹配]' : `[无匹配]\n\n${notice}`);
     }
-    let out = results.join('\n');
-    if (results.length >= MAX_MATCHES) {
-      out += `\n\n[结果已达上限 ${MAX_MATCHES} 条，可能还有更多匹配]`;
+
+    // 匹配数超过内联上限：完整清单落盘，内联只给前 MAX_MATCHES 条 + 定位符。
+    // 落盘失败（只读工作目录等）时退回旧行为——明说上限、不承诺不存在的文件。
+    if (results.length > MAX_MATCHES) {
+      const inline = results.slice(0, MAX_MATCHES);
+      const full = [...results, ...(notice === '' ? [] : ['', notice])].join('\n');
+      const ref = createSpillStore({ cwd: ctx.cwd, sessionId: ctx.sessionId }).save(full, {
+        tool: 'grep',
+        // 原始 pattern 直接进 suggestedName：safeSegment 会把它清洗成单段安全名，
+        // 不需要在这里预截断（截断了反而丢掉可读性）。
+        suggestedName: `grep-${input.pattern}.txt`,
+      });
+      if (ref !== null) {
+        const capped = results.length >= MAX_MATCHES_SPILL;
+        const detail = capped
+          ? `共收集 ${results.length} 条（已达收集上限，文件中也可能不是全部匹配）`
+          : `共 ${results.length} 条`;
+        let out = inline.join('\n');
+        out += `\n\n${formatSpillNotice(ref, { detail })}`;
+        if (notice !== '') out += `\n\n${notice}`;
+        return ok(out);
+      }
+      let out = inline.join('\n');
+      out += `\n\n[结果已达上限 ${MAX_MATCHES} 条，完整结果未能落盘，可能还有更多匹配]`;
+      if (notice !== '') out += `\n\n${notice}`;
+      return ok(out);
     }
+
+    let out = results.join('\n');
     if (notice !== '') out += `\n\n${notice}`;
     return ok(out);
   },

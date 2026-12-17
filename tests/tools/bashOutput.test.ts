@@ -9,13 +9,14 @@ import {
   utimesSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   createOutputCollector,
   renderOutputNotes,
   OUTPUT_COMPLETE_FRAME,
   type OutputSnapshot,
 } from '../../src/tools/bashOutput.js';
+import { getToolOutputDirs, TOOL_OUTPUT_DIR_ENV } from '../../src/tools/toolOutputDir.js';
 
 /**
  * bash 输出收集器：两条流分别记账 + 触顶溢出落盘。
@@ -35,12 +36,25 @@ import {
  */
 
 let dir: string;
+let fakeHome: string;
+let previousTestHome: string | undefined;
+let previousOutputOverride: string | undefined;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'sc-bashout-'));
+  fakeHome = mkdtempSync(join(tmpdir(), 'sc-bashout-home-'));
+  previousTestHome = process.env.STEP_CODE_TEST_HOME;
+  previousOutputOverride = process.env[TOOL_OUTPUT_DIR_ENV];
+  process.env.STEP_CODE_TEST_HOME = fakeHome;
+  delete process.env[TOOL_OUTPUT_DIR_ENV];
 });
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
+  rmSync(fakeHome, { recursive: true, force: true });
+  if (previousTestHome === undefined) delete process.env.STEP_CODE_TEST_HOME;
+  else process.env.STEP_CODE_TEST_HOME = previousTestHome;
+  if (previousOutputOverride === undefined) delete process.env[TOOL_OUTPUT_DIR_ENV];
+  else process.env[TOOL_OUTPUT_DIR_ENV] = previousOutputOverride;
 });
 
 const buf = (s: string): Buffer => Buffer.from(s, 'utf8');
@@ -78,6 +92,14 @@ describe('两条流分别记账', () => {
     const snap = c.snapshot();
     expect(snap.text).toBe('AAAA'); // 内存封顶
     expect(snap.droppedStdout).toBe(100); // 计数不封顶
+  });
+
+  it('cwd: null 仍完全关闭溢出落盘', () => {
+    const c = createOutputCollector({ stdoutBudget: 2, stderrBudget: 2, cwd: null });
+    c.append(buf('AA'), 'stdout');
+    c.append(buf('BB'), 'stdout');
+    expect(c.snapshot().overflowPath).toBeNull();
+    c.close();
   });
 
   it('合并顺序按到达顺序，不因分流而重排', () => {
@@ -211,10 +233,11 @@ describe('触顶溢出落盘', () => {
   });
 
   it('落盘失败时静默降级为纯丢弃，不抛异常、不影响命令结果', () => {
-    // 把一个**文件**当作 cwd：mkdirSync 必然失败
+    // 把一个**文件**当作显式输出根：mkdirSync 必然失败
     const notADir = join(dir, 'blocker');
     writeFileSync(notADir, 'x');
-    const c = createOutputCollector({ stdoutBudget: 2, stderrBudget: 2, cwd: notADir });
+    process.env[TOOL_OUTPUT_DIR_ENV] = notADir;
+    const c = createOutputCollector({ stdoutBudget: 2, stderrBudget: 2, cwd: dir });
 
     expect(() => {
       c.append(buf('AA'), 'stdout');
@@ -228,7 +251,7 @@ describe('触顶溢出落盘', () => {
   });
 
   it('溢出文件数超上限时清理最旧的，不无限堆积', () => {
-    const outDir = join(dir, '.step-code', 'tool-output');
+    const outDir = getToolOutputDirs(dir).toolOutput;
     mkdirSync(outDir, { recursive: true });
     // 造 25 个旧文件，mtime 递增，便于确认删的是最旧那批
     for (let i = 0; i < 25; i++) {
@@ -251,6 +274,19 @@ describe('触顶溢出落盘', () => {
     // 删的是最旧的：old-0 必然已被清掉，最新的 old-24 应还在
     expect(logs).not.toContain('bash-old-0.log');
     expect(logs).toContain('bash-old-24.log');
+  });
+
+  it('环境变量覆盖输出根目录，提示使用绝对可读路径', () => {
+    const override = join(fakeHome, 'custom-root');
+    process.env[TOOL_OUTPUT_DIR_ENV] = override;
+    const c = createOutputCollector({ stdoutBudget: 2, stderrBudget: 2, cwd: dir });
+    c.append(buf('AA'), 'stdout');
+    c.append(buf('BBBB'), 'stdout');
+    const snap = c.snapshot();
+    expect(snap.overflowPath).not.toBeNull();
+    expect(dirname(snap.overflowPath!)).toBe(join(override, 'tool-output'));
+    expect(renderOutputNotes(snap, { canDelegate: false, cwd: dir })[0]).toContain(snap.overflowPath!);
+    c.close();
   });
 });
 
@@ -286,6 +322,16 @@ describe('renderOutputNotes：报真实总量 + 给可执行下一步', () => {
     const s = notes.join('\n');
     expect(s).toContain('read_file');
     expect(s).not.toContain('子 agent');
+  });
+
+  it('项目内输出提示相对 cwd 的路径', () => {
+    const localPath = join(dir, '.step-code', 'tool-output', 'bash-local.log');
+    const notes = renderOutputNotes(
+      { ...base, droppedStdout: 1, overflowPath: localPath, overflowBytes: 3 },
+      { canDelegate: false, cwd: dir },
+    );
+    expect(notes.join('\n')).toContain('.step-code/tool-output/bash-local.log');
+    expect(notes.join('\n')).not.toContain(localPath);
   });
 
   it('落盘失败：明说不可恢复并给重定向替代路径，不假装还能找回', () => {

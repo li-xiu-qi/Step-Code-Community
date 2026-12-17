@@ -13,6 +13,7 @@
  */
 
 import type { StoredMessage } from './message.js';
+import { SPILL_NOTICE_PHRASE } from '../tools/spill.js';
 
 /* ------------------------------------------------------------------ */
 /* 类型定义                                                           */
@@ -34,6 +35,20 @@ export type RoundLoopVerdict =
 /* ------------------------------------------------------------------ */
 
 /**
+ * 抹掉工具结果里的瞬时落盘定位符。
+ *
+ * 溢出工具结果里带着「完整内容已保存到 <路径>（约 X KB，共 N 条）」。同一个调用重放时
+ * 内容逐字节相同，但落盘文件名含时间戳与序号，每轮都在变——把它算进指纹，指纹永远不等，
+ * 检测静默失效（实测：4 轮完全相同的 grep 一次都没触发 warn/stop）。
+ * 只抹路径，保留字节数与条数：这两项本身随内容变化，属于有效信号。
+ */
+const SPILL_LOCATOR_RE = new RegExp(`(${SPILL_NOTICE_PHRASE} )[^（\\n]+(（)`, 'g');
+
+function stripVolatileLocator(text: string): string {
+  return text.replace(SPILL_LOCATOR_RE, '$1<落盘定位符>$2');
+}
+
+/**
  * 从 messages 尾部取「最后一条 assistant 消息（倒数第二条）+ 紧随其后的 tool_result user 消息（最后一条）」，
  * 拼出稳定指纹字符串。尾部结构不匹配返回 null。
  *
@@ -41,6 +56,7 @@ export type RoundLoopVerdict =
  * "紧随的 tool_result user" = 紧跟在 assistant 之后的那条 role='user' 消息（工具结果回灌）。
  *
  * 排除 tool_use id 与消息 ts——这两样每轮必然不同，含了指纹永远不等、检测静默失效。
+ * 同理排除溢出落盘定位符里的文件名（见 stripVolatileLocator）。
  *
  * @param messages 完整 storage 历史（只读，不修改）
  */
@@ -106,7 +122,7 @@ export function fingerprintRound(messages: StoredMessage[]): string | null {
     toolFingerprint = parts.join('|');
   }
 
-  return `${assistantFingerprint}||${toolFingerprint}`;
+  return `${assistantFingerprint}||${stripVolatileLocator(toolFingerprint)}`;
 }
 
 /* ------------------------------------------------------------------ */

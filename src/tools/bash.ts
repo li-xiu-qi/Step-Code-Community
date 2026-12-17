@@ -72,7 +72,7 @@ export function prepareCommand(
  * 因此改用与工具结果兜底同一个中间截断（头 60% + 尾 40%，中间标注省略量），
  * 复用 `truncateMiddle` 而不另写一份，避免两处截断行为漂移。
  */
-function truncateOutput(snap: OutputSnapshot, canDelegate: boolean): string {
+function truncateOutput(snap: OutputSnapshot, canDelegate: boolean, cwd: string): string {
   const notes: string[] = [];
   const out = snap.text;
   let body = out;
@@ -80,7 +80,7 @@ function truncateOutput(snap: OutputSnapshot, canDelegate: boolean): string {
     body = truncateMiddle(out, MAX_OUTPUT);
     notes.push(`输出已截断，共 ${out.length} 字符`);
   }
-  notes.push(...renderOutputNotes(snap, { canDelegate }));
+  notes.push(...renderOutputNotes(snap, { canDelegate, cwd }));
   if (notes.length === 0) return out;
   return `${body}\n\n[${notes.join('；')}]`;
 }
@@ -98,8 +98,13 @@ function truncateOutput(snap: OutputSnapshot, canDelegate: boolean): string {
  * 空输出时退回纯结论：命令还没产出任何字节就被杀时，挂状态后缀没有意义，
  * 一句结论比「\n\n[命令被中断...]」更干净。
  */
-function renderInterrupted(snap: OutputSnapshot, canDelegate: boolean, suffix = '[命令被中断，以上输出不完整]'): string {
-  const body = truncateOutput(snap, canDelegate);
+function renderInterrupted(
+  snap: OutputSnapshot,
+  canDelegate: boolean,
+  cwd: string,
+  suffix = '[命令被中断，以上输出不完整]',
+): string {
+  const body = truncateOutput(snap, canDelegate, cwd);
   if (body === '') return `命令被用户中断，未产生输出。${suffix}`;
   return `${body}\n\n${suffix}`;
 }
@@ -138,6 +143,17 @@ function runForeground(
     }
 
     let settled = false;
+    const { onToolActivity, toolCallId } = ctx;
+    // A quiet foreground child still owns this invocation. Its own deadline
+    // bounds these updates, and no command output is sent by the timer.
+    const activityTimer = onToolActivity && toolCallId && proc.pid !== undefined
+      ? setInterval(() => {
+          if (!ctx.signal?.aborted && proc.exitCode === null && proc.signalCode === null) {
+            onToolActivity(toolCallId);
+          }
+        }, 5_000)
+      : undefined;
+    activityTimer?.unref();
     /**
      * 输出收集：两条流**分别记账**，触顶后溢出落盘（细节与理由见 bashOutput.ts 顶部）。
      *
@@ -174,6 +190,7 @@ function runForeground(
     /** 清理前台计时与自身监听。必须按引用摘除：转后台后 manager 在同一进程上挂了自己的监听，全量摘除会误伤。 */
     const cleanup = (): void => {
       clearTimeout(timer);
+      clearInterval(activityTimer);
       drain.clear();
       ctx.signal?.removeEventListener('abort', onAbort);
       proc.removeListener('close', onClose);
@@ -262,10 +279,10 @@ function runForeground(
       if (ctx.signal?.aborted || aborted) {
         // 中断也要交出已收集的输出并标注原因：只说「已终止」却不给输出，
         // 模型不知道该中断前跑出了什么。状态后缀进输出尾部，与正常退出的退出码标注对称。
-        finish(fail(renderInterrupted(collector.snapshot(), canDelegate)));
+        finish(fail(renderInterrupted(collector.snapshot(), canDelegate, ctx.cwd)));
         return;
       }
-      const text = truncateOutput(collector.snapshot(), canDelegate);
+      const text = truncateOutput(collector.snapshot(), canDelegate, ctx.cwd);
       const code = exitCode ?? 0;
       if (code !== 0) {
         // 非零退出：按 bash 约定填 errorCode（126=权限拒绝, 127=命令不存在），
@@ -296,7 +313,7 @@ function runForeground(
       void background.waitForegroundRelease(id).then((reason) => {
         if (settled || reason === 'terminal') return;
         const snap = collector.snapshot();
-        const partial = snap.text === '' ? '（暂无输出）' : truncateOutput(snap, canDelegate);
+        const partial = snap.text === '' ? '（暂无输出）' : truncateOutput(snap, canDelegate, ctx.cwd);
         // 空结果的两种解释：命令跑完了没输出，还是命令没跑完被截断。
         // 走到这里说明命令仍在后台运行（close 路径不会到达），退出码未知，
         // 所以一律标记未完成——这是唯一能挡住「拿截断输出当已完成检索」的地方。
@@ -321,7 +338,12 @@ function runForeground(
         terminateProcTree(proc);
         // 同样交出已收集的输出并标注超时原因：只说「超时被终止」却不给输出，
         // 模型不知道该超时前跑出了什么。与中断路径共用状态后缀逻辑。
-        const timedOut = renderInterrupted(collector.snapshot(), canDelegate, `[命令超时（${timeoutSec}s）后被终止，以上输出不完整]`);
+        const timedOut = renderInterrupted(
+          collector.snapshot(),
+          canDelegate,
+          ctx.cwd,
+          `[命令超时（${timeoutSec}s）后被终止，以上输出不完整]`,
+        );
         finish(fail(timedOut));
         return;
       }

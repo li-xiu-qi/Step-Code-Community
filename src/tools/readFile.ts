@@ -1,5 +1,5 @@
 import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
-import { extname } from 'node:path';
+import { extname, isAbsolute, relative } from 'node:path';
 import { z } from 'zod';
 import { resolvePath } from './fsutil.js';
 import { parseImageMeta } from './imageMeta.js';
@@ -118,13 +118,19 @@ function containsNul(buf: Buffer): boolean {
 /**
  * 渲染读取窗口：每行「行号<TAB>内容」+ 末尾 <system> 状态块。
  * 全量读与流式分页读共用，保证两条路径的输出格式逐字符一致。
+ *
+ * `canGrep` 为真时截断提示里补上 grep 取回路径。仅当文件位于 cwd 内时才为真——
+ * grep 工具有搜索范围隔离，对 cwd 外的文件提这条建议只会换来一条报错。
+ * 刻意不把文件复制进 spill 落盘区：源文件就在原地，分页与检索两条路都通，
+ * 复制一份反而多出一份会与源文件漂移的副本。
  */
-function renderWindow(slice: string[], start: number, totalLines: number): string {
+function renderWindow(slice: string[], start: number, totalLines: number, canGrep = false): string {
   const endLine = start + slice.length;
   const truncated = endLine < totalLines;
   const numbered = slice.map((line, i) => `${start + i + 1}\t${line}`).join('\n');
+  const next = canGrep ? '用 offset/limit 继续翻页，或用 grep 在该文件里搜关键行' : '用 offset/limit 继续翻页';
   const status = `<system>已读取第 ${start + 1}-${endLine} 行，共 ${totalLines} 行${
-    truncated ? '（已截断，用 offset/limit 继续翻页）' : '（完整）'
+    truncated ? `（已截断，${next}）` : '（完整）'
   }。</system>`;
   return `${numbered}\n${status}`;
 }
@@ -196,7 +202,7 @@ export const readFileTool: ToolDef<z.infer<typeof schema>> = {
       }
       // 记录文件快照（供 Stale Guard 检查）
       ctx.fileGuard?.track(abs);
-      return ok(renderWindow(win.lines, start, win.totalLines));
+      return ok(renderWindow(win.lines, start, win.totalLines, insideCwd(ctx.cwd, abs)));
     }
 
     let text: string;
@@ -214,6 +220,16 @@ export const readFileTool: ToolDef<z.infer<typeof schema>> = {
     }
 
     const lines = text.split('\n');
-    return ok(renderWindow(lines.slice(start, start + count), start, lines.length));
+    return ok(renderWindow(lines.slice(start, start + count), start, lines.length, insideCwd(ctx.cwd, abs)));
   },
 };
+
+/**
+ * 文件是否位于 cwd 内（含 cwd 本身）。
+ * 截断提示只在文件可被 grep 检索时才建议 grep——grep 工具有 cwd 隔离，
+ * 对 cwd 外的文件提这条建议只会换来一条「搜索范围超出」的报错。
+ */
+function insideCwd(cwd: string, abs: string): boolean {
+  const rel = relative(cwd, abs);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}

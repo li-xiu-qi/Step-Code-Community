@@ -1,8 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createSpillStore } from '../../src/tools/spill.js';
+import { TOOL_OUTPUT_DIR_ENV } from '../../src/tools/toolOutputDir.js';
 import {
   capToolResult,
   truncateMiddle,
   DEFAULT_MAX_TOOL_RESULT_CHARS,
+  SPILL_PREVIEW_HEAD_CHARS,
+  SPILL_PREVIEW_TAIL_CHARS,
 } from '../../src/agent/toolResultLimit.js';
 
 describe('truncateMiddle', () => {
@@ -78,5 +85,111 @@ describe('capToolResult', () => {
   it('maxChars 为 0 时不限制（配置侧可关闭本层）', () => {
     const r = { content: 'z'.repeat(1_000_000), isError: false };
     expect(capToolResult(r, 0)).toBe(r);
+  });
+});
+
+/**
+ * 兜底层的溢出落盘接线。
+ *
+ * 存储语义本身在 tests/tools/spill.test.ts 用直接构造覆盖；这里只守「装没装对」：
+ * 超限结果是不是整份落盘、内联是不是换成预览加通知、以及三条回退路径
+ * （落盘失败 / 已带通知 / 上限比预览预算还紧）是否都退回到中间截断。
+ */
+describe('capToolResult 溢出落盘', () => {
+  const big = (): string => 'HEAD_START' + 'x'.repeat(50_000) + 'NEEDLE_IN_MIDDLE' + 'y'.repeat(50_000) + 'TAIL_END';
+  let cwd: string;
+  let fakeHome: string;
+  let previousTestHome: string | undefined;
+  let previousOutputOverride: string | undefined;
+  let store: ReturnType<typeof createSpillStore>;
+
+  beforeEach(() => {
+    cwd = mkdtempSync(join(tmpdir(), 'sc-capspill-'));
+    fakeHome = mkdtempSync(join(tmpdir(), 'sc-capspill-home-'));
+    previousTestHome = process.env.STEP_CODE_TEST_HOME;
+    previousOutputOverride = process.env[TOOL_OUTPUT_DIR_ENV];
+    process.env.STEP_CODE_TEST_HOME = fakeHome;
+    delete process.env[TOOL_OUTPUT_DIR_ENV];
+    store = createSpillStore({ cwd, sessionId: 'sess-a' });
+  });
+
+  afterEach(() => {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+    if (previousTestHome === undefined) delete process.env.STEP_CODE_TEST_HOME;
+    else process.env.STEP_CODE_TEST_HOME = previousTestHome;
+    if (previousOutputOverride === undefined) delete process.env[TOOL_OUTPUT_DIR_ENV];
+    else process.env[TOOL_OUTPUT_DIR_ENV] = previousOutputOverride;
+  });
+
+  /** 从通知里取出 spill 文件路径。 */
+  function spilledPath(content: string): string {
+    const m = /完整内容已保存到 (\S+?)（/.exec(content);
+    expect(m).not.toBeNull();
+    return m![1]!;
+  }
+
+  /** 落盘文件所在的会话目录（目录名是 sessionId 的哈希，别去猜）。 */
+  function sessionDirOf(content: string): string {
+    return dirname(spilledPath(content));
+  }
+
+  it('超限时完整内容落盘，内联换成头尾预览加定位符通知', () => {
+    const text = big();
+    const r = { content: text, isError: false };
+    const out = capToolResult(r, 10_000, store, 'bash');
+
+    expect(out).not.toBe(r);
+    expect(out.content).toContain('HEAD_START');
+    expect(out.content).toContain('TAIL_END');
+    expect(out.content).toContain('完整内容已保存到');
+    // 中段不摊在上下文里，只在落盘文件里
+    expect(out.content).not.toContain('NEEDLE_IN_MIDDLE');
+
+    const path = spilledPath(out.content);
+    expect(path).toContain('bash'); // toolName 进文件名
+    expect(readFileSync(path, 'utf8')).toBe(text); // 落盘的是完整原文，不是预览
+    expect(out.content).toContain('约 '); // 通知里报了省略量
+  });
+
+  it('未超限时不落盘（saver 一次都不该被调用）', () => {
+    const calls: unknown[] = [];
+    const spy = { save: (c: string) => (calls.push(c), store.save(c)) };
+    const r = { content: 'tiny', isError: false };
+    expect(capToolResult(r, 10_000, spy)).toBe(r);
+    expect(calls.length).toBe(0);
+  });
+
+  it('落盘不可用时回退中间截断：英文标记、头尾仍在、不承诺文件', () => {
+    const dead = { save: () => null };
+    const text = big();
+    const out = capToolResult({ content: text, isError: false }, 10_000, dead, 'bash');
+    expect(out.content).toContain('characters omitted by the tool-result size cap');
+    expect(out.content).toContain('HEAD_START');
+    expect(out.content).toContain('TAIL_END');
+    expect(out.content.length).toBeLessThanOrEqual(10_000);
+    expect(out.content).not.toContain('完整内容已保存到');
+  });
+
+  it('结果已带 spill 通知时不二次落盘（grep 自己落过盘的那份）', () => {
+    const text = big();
+    const first = capToolResult({ content: text, isError: false }, 10_000, store, 'bash');
+    expect(first.content).toContain('完整内容已保存到');
+    const filesAfterFirst = readdirSync(sessionDirOf(first.content)).length;
+    expect(filesAfterFirst).toBe(1);
+
+    // 已带通知的内容本身仍超限时，走中间截断，不再写第二份盘
+    // （通知文本会作为被保留的尾部一起活下来，这不代表二次落盘；判据是文件数没变）
+    const second = capToolResult({ content: first.content, isError: false }, 5_000, store, 'bash');
+    expect(second.content).toContain('characters omitted by the tool-result size cap');
+    expect(readdirSync(sessionDirOf(first.content)).length).toBe(1);
+  });
+
+  it('上限比预览预算还紧时不落盘（那时的痛点是上限太紧，落盘不解决）', () => {
+    const tight = SPILL_PREVIEW_HEAD_CHARS + SPILL_PREVIEW_TAIL_CHARS;
+    const out = capToolResult({ content: big(), isError: false }, tight, store, 'bash');
+    expect(out.content).toContain('characters omitted by the tool-result size cap');
+    expect(out.content).not.toContain('完整内容已保存到');
+    expect(out.content.length).toBeLessThanOrEqual(tight);
   });
 });

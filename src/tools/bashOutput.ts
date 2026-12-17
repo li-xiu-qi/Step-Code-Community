@@ -1,5 +1,6 @@
 import { closeSync, mkdirSync, openSync, readdirSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
+import { getToolOutputDirs, readableToolOutputPath } from './toolOutputDir.js';
 
 /**
  * 前台命令的输出收集器：**两条流分别记账**，触顶后**溢出落盘**。
@@ -81,9 +82,6 @@ const SHARED_BUDGET = TOTAL_BUDGET - PER_STREAM_RESERVE * 2;
 
 /** 溢出文件保留个数上限：写新文件前把最旧的删到这个数以内，防止无限堆积。 */
 const MAX_OVERFLOW_FILES = 20;
-/** 溢出文件所在目录（相对 cwd），与 journal/ workflows/ 同址，已在 gitignore。 */
-const OVERFLOW_SUBDIR = join('.step-code', 'tool-output');
-
 export interface OutputCollectorOptions {
   /** 该流保底额（字节）：即使另一条流占满共享池，这部分也 guaranteed。 */
   stdoutReserve?: number;
@@ -234,6 +232,8 @@ let seqCounter = 0;
  */
 export function createOutputCollector(opts: OutputCollectorOptions = {}): OutputCollector {
   const cwd = opts.cwd === undefined ? process.cwd() : opts.cwd;
+  // cwd: null remains a hard no-disk mode; otherwise share the same per-cwd location as edit/spill.
+  const overflowDir = cwd === null ? null : getToolOutputDirs(cwd).toolOutput;
   const nowFn = opts.now ?? ((): Date => new Date());
 
   const stdoutReserve = opts.stdoutReserve ?? PER_STREAM_RESERVE;
@@ -269,13 +269,12 @@ export function createOutputCollector(opts: OutputCollectorOptions = {}): Output
 
   /** 首次触顶时开文件并把已收集内容冲进去。失败则永久降级。 */
   const ensureOverflowFile = (): void => {
-    if (fd !== null || overflowDisabled || cwd === null) return;
+    if (fd !== null || overflowDisabled || overflowDir === null) return;
     try {
-      const dir = join(cwd, OVERFLOW_SUBDIR);
-      pruneOverflowDir(dir);
-      mkdirSync(dir, { recursive: true });
+      pruneOverflowDir(overflowDir);
+      mkdirSync(overflowDir, { recursive: true });
       seqCounter += 1;
-      const p = join(dir, timestampName(nowFn(), seqCounter));
+      const p = join(overflowDir, timestampName(nowFn(), seqCounter));
       const handle = openSync(p, 'a');
       // 先把内存里已有的部分写入，文件才是「完整输出」而不是「触顶后的尾巴」。
       // 用原始字节而非解码后的文本：解码是有损的（边界替换字符），落盘不该继承这个损失。
@@ -412,7 +411,7 @@ export function createOutputCollector(opts: OutputCollectorOptions = {}): Output
  * 2. **给可执行的下一步**，且优先给不会撑爆自己上下文的那一步：有子 agent 可用时
  *    建议委派去筛（大输出留在子上下文里），没有才建议自己分页读。
  */
-export function renderOutputNotes(snap: OutputSnapshot, opts: { canDelegate: boolean }): string[] {
+export function renderOutputNotes(snap: OutputSnapshot, opts: { canDelegate: boolean; cwd?: string }): string[] {
   const notes: string[] = [];
   const droppedTotal = snap.droppedStdout + snap.droppedStderr;
   if (droppedTotal === 0) return notes;
@@ -424,11 +423,12 @@ export function renderOutputNotes(snap: OutputSnapshot, opts: { canDelegate: boo
 
   if (snap.overflowPath !== null) {
     // 有落盘：内存里少的那部分文件里有，给出取用路径
+    const path = opts.cwd === undefined ? snap.overflowPath : readableToolOutputPath(opts.cwd, snap.overflowPath);
     const next = opts.canDelegate
-      ? `完整输出已存到 ${snap.overflowPath}（约 ${kb(snap.overflowBytes)}）。` +
+      ? `完整输出已存到 ${path}（约 ${kb(snap.overflowBytes)}）。` +
         `需要它的内容时优先派子 agent 去读并只回结论，避免把整份日志拉进当前上下文；` +
         `自己看就用 read_file 配 offset/limit 分页，或用 grep 在该文件里搜关键行。`
-      : `完整输出已存到 ${snap.overflowPath}（约 ${kb(snap.overflowBytes)}），` +
+      : `完整输出已存到 ${path}（约 ${kb(snap.overflowBytes)}），` +
         `用 read_file 配 offset/limit 分页读，或用 grep 在该文件里搜关键行。`;
     notes.push(`超出内存收集上限的 ${parts.join(' + ')} 未包含在上面的正文里；${next}`);
   } else {

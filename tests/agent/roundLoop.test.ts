@@ -133,6 +133,28 @@ describe('fingerprintRound：指纹生成', () => {
     expect(fingerprintRound(msgsA)).toBe(fingerprintRound(msgsB));
   });
 
+  it('溢出落盘定位符里的文件名不参与指纹（每轮落盘名不同，否则检测静默失效）', () => {
+    // 同一份 grep 结果两次落盘：文件名「时间戳-序号-工具名」必然不同，内容其余逐字节相同。
+    const spilled = (name: string): string =>
+      `a.txt:1:foo\n\n[完整内容已保存到 C:\\Users\\x\\.step-code\\projects\\p1\\spill\\session-pid-1234\\${name}（约 37 KB，共 440 条）；取回方式：用 read_file 读该路径。]`;
+    const msgsA = makeRound(
+      [toolUseBlock('c1', 'grep', { pattern: 'foo' })],
+      [toolResultBlock('c1', spilled('mxr699fy-grep-foo.txt.txt'))],
+    );
+    const msgsB = makeRound(
+      [toolUseBlock('c1', 'grep', { pattern: 'foo' })],
+      [toolResultBlock('c1', spilled('mxr69acc-grep-foo.txt.txt'))],
+    );
+    expect(fingerprintRound(msgsA)).toBe(fingerprintRound(msgsB));
+
+    // 字节数变化仍是有效信号：换内容大小 → 指纹不同
+    const msgsC = makeRound(
+      [toolUseBlock('c1', 'grep', { pattern: 'foo' })],
+      [toolResultBlock('c1', spilled('mxr69acc-grep-foo.txt.txt').replace('37 KB', '41 KB'))],
+    );
+    expect(fingerprintRound(msgsA)).not.toBe(fingerprintRound(msgsC));
+  });
+
   it('assistant text 块变化 → 指纹不同', () => {
     const msgsA = makeRound(
       [textBlock('我来搜索。'), toolUseBlock('c1', 'grep', { query: 'foo' })],
