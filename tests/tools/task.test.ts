@@ -49,6 +49,49 @@ describe('task 工具', () => {
     expect(r.content).toContain('不支持');
   });
 
+  // 任务条目完成后不删除（终态任务仍要供 task_output 读取），长会话能攒到几百条。
+  // 下面三条钉住列表侧的收敛：截断命令、限制条数、按状态筛选。
+  const fakeMgr = (tasks: Array<{ id: string; status: string; command: string; startedAt: string; exitCode?: number }>) =>
+    ({ list: () => tasks }) as unknown as BackgroundManager;
+
+  it('task_list 截断超长命令并给出汇总', async () => {
+    const long = `echo ${'x'.repeat(400)}`;
+    const mgr = fakeMgr([{ id: 't1', status: 'completed', command: long, startedAt: '2026-10-27T10:00:00.000Z', exitCode: 0 }]);
+    const r = await taskListTool.execute({}, { cwd: process.cwd(), background: mgr });
+    const line = r.content.split('\n').find((l) => l.includes('t1'))!;
+    expect(line).toContain('…');
+    expect(line.length).toBeLessThan(200);
+    expect(r.content).toContain('共 1 个任务');
+    expect(r.content).toContain('(exit 0)');
+  });
+
+  it('task_list 默认只返回最近 40 条并提示截断', async () => {
+    const tasks = Array.from({ length: 60 }, (_, i) => ({
+      id: `t${i}`,
+      status: 'completed',
+      command: `cmd ${i}`,
+      startedAt: `2026-10-27T10:${String(i).padStart(2, '0')}:00.000Z`,
+    }));
+    const r = await taskListTool.execute({}, { cwd: process.cwd(), background: fakeMgr(tasks) });
+    expect(r.content).toContain('显示最近 40 个');
+    // 最近的在最前面：t59 开始时间最晚
+    const first = r.content.split('\n')[1]!;
+    expect(first).toContain('t59');
+  });
+
+  it('task_list 支持按状态筛选', async () => {
+    const mgr = fakeMgr([
+      { id: 'a', status: 'running', command: 'sleep', startedAt: '2026-10-27T10:00:00.000Z' },
+      { id: 'b', status: 'completed', command: 'echo', startedAt: '2026-10-27T11:00:00.000Z' },
+    ]);
+    const active = await taskListTool.execute({ status: 'active' }, { cwd: process.cwd(), background: mgr });
+    expect(active.content).toContain('[running]');
+    expect(active.content).not.toContain('[completed]');
+    const done = await taskListTool.execute({ status: 'done' }, { cwd: process.cwd(), background: mgr });
+    expect(done.content).toContain('[completed]');
+    expect(done.content).not.toContain('[running]');
+  });
+
   it('task_output / task_stop 查询与终止', async () => {
     const mgr = new BackgroundManager();
     const id = mgr.start('echo hello', process.platform === 'win32' ? 'cmd.exe' : '/bin/sh', process.platform === 'win32' ? ['/c', 'echo hello'] : ['-c', 'echo hello'], process.cwd());

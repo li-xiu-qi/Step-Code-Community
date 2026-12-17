@@ -6,7 +6,8 @@
  * 组件在两条协议路径下的网格与缓存行为。协议路径用 STEP_CODE_IMAGE_PROTOCOL
  * 环境变量强制，不依赖测试机的终端环境。
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { decode } from 'sixel';
 import {
   composeThumbnailRow,
@@ -21,6 +22,11 @@ import {
   type DecodedImage,
 } from '../../src/tui-pi/imageBlock.js';
 
+vi.mock('node:child_process', async (importOriginal) => ({
+  ...await importOriginal<typeof import('node:child_process')>(),
+  spawnSync: vi.fn(),
+}));
+
 /** 8x6 四色块 PNG：左上红(230,57,70)、右上深蓝(29,53,87)、左下白、右下黑。 */
 const PNG_B64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAGCAIAAABxZ0isAAAAJElEQVR4nGN8ZunGAAPmfwThbCY4Cw3glGD8//8/gsPISIFRAFoTBbTJYCKiAAAAAElFTkSuQmCC';
@@ -32,6 +38,8 @@ const GCR = String.fromCharCode(0x24);
 
 afterEach(() => {
   delete process.env.STEP_CODE_IMAGE_PROTOCOL;
+  vi.unstubAllEnvs();
+  vi.resetAllMocks();
 });
 
 describe('decodePNG', () => {
@@ -270,6 +278,19 @@ describe('encodeSixel', () => {
 });
 
 describe('detectImageProtocol', () => {
+  it('同一个 Windows Terminal 会话只探测一次，显式覆盖仍立即生效', () => {
+    vi.stubEnv('WT_SESSION', 'test-image-protocol-session');
+    vi.stubEnv('STEP_CODE_IMAGE_PROTOCOL', undefined);
+    vi.mocked(spawnSync).mockReturnValue({
+      pid: 1, output: [], stdout: 'Windows Terminal 1.23', stderr: '', status: 0, signal: null,
+    });
+    expect(detectImageProtocol()).toBe('sixel');
+    expect(detectImageProtocol()).toBe('sixel');
+    expect(spawnSync).toHaveBeenCalledTimes(1);
+    vi.stubEnv('STEP_CODE_IMAGE_PROTOCOL', 'halfblock');
+    expect(detectImageProtocol()).toBe('halfblock');
+  });
+
   it('环境变量强制 sixel / halfblock', () => {
     process.env.STEP_CODE_IMAGE_PROTOCOL = 'sixel';
     expect(detectImageProtocol()).toBe('sixel');

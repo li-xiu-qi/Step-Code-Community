@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 轻量入口：只处理 --help/--version 和两个无头子命令（doctor/export-debug-zip），
- * 其余命令动态加载 cli-app.ts（含完整 agent 栈），避免 --help 时加载整棵模块树。
+ * ACP 进入独立的协议服务入口，交互和任务命令才加载完整 CLI。
  *
  * 启动性能：`step-code --help` 只加载 commander + buildInfo（< 1s），
  * 不再触发 44 个静态 import 的全量模块树求值。
@@ -33,7 +33,8 @@ program
   .option('--pi', '用 pi-tui 前端渲染交互界面')
   .option('--no-skills', '禁用 skill 清单注入（调试用：排除 skill 路由对模型的干扰）')
   .option('--no-agents-md', '禁用 AGENTS.md 加载（调试用：排除项目约定对模型的干扰）')
-  .option('--acp', 'ACP 服务端模式：stdin/stdout JSON-RPC，供 IDE 等外部工具驱动');
+  .option('--acp', 'ACP 服务端模式：stdin/stdout JSON-RPC，供 IDE 等外部工具驱动')
+  .option('--rpc', 'Step Code 原生 JSON-RPC 服务端模式');
 
 // 堆重启动会插入 Node 诊断参数，直接 parse() 会错位吞掉第一个业务参数。
 // 优先使用 main.ts 保存的原始 argv，并在读取后删除，避免继续传给孙进程。
@@ -43,9 +44,30 @@ const argv = reexecArgs === undefined ? process.argv : JSON.parse(reexecArgs) as
 program.parse(argv);
 
 // --help / --version 由 commander 在 parse() 内处理并 process.exit，不会执行到此。
-// 后续所有命令路径都需要完整 agent 栈，统一委托给 cli-app.ts。
-// doctor / export-debug-zip 是无头轻量命令，用动态 import 避免加载 agent 栈。
+// init / setup / doctor / export-debug-zip 是轻量独立子命令，用动态 import 避免加载 agent 栈。
 const args0 = program.args[0];
+
+if (args0 === 'init' || args0 === 'setup') {
+  const { configureLogger } = await import('./utils/logger.js');
+  const { FIRST_RUN_DOCS_URL, runFirstRunPi } = await import('./tui-pi/FirstRun.js');
+  const { t } = await import('./i18n.js');
+  configureLogger({ mode: 'headless' });
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    process.stderr.write(`${t('firstRun.initRequiresTty', { url: FIRST_RUN_DOCS_URL })}\n`);
+    process.exit(1);
+  }
+  const res = await runFirstRunPi({ mode: 'init' });
+  if (res.kind === 'configured') {
+    process.stdout.write(`${t('firstRun.initDone', { provider: res.provider, model: res.model })}\n`);
+    process.exit(0);
+  }
+  if (res.kind === 'docs') {
+    process.stderr.write(`${t('firstRun.docsNotice', { url: res.url })}\n`);
+    process.exit(0);
+  }
+  process.stderr.write(`${t('firstRun.initCancelled')}\n`);
+  process.exit(0);
+}
 
 if (args0 === 'export-debug-zip') {
   const { configureLogger } = await import('./utils/logger.js');
@@ -108,6 +130,56 @@ if (args0 === 'skill') {
   process.exit(res.code);
 }
 
+// step tool usage [global] [json]：只读工具调用统计，不创建 provider、不访问模型 API。
+// 数据源是会话 wire 的 tool.settle 事件，不需要额外埋点，统计口径与会话历史一致。
+if (args0 === 'tool') {
+  if (program.args[1] !== 'usage') {
+    process.stderr.write('usage: step tool usage [global] [json]\n');
+    process.exit(1);
+  }
+  const tokens = program.args.slice(2);
+  const unknown = tokens.filter((a) => a !== 'global' && a !== 'json');
+  if (unknown.length > 0) {
+    process.stderr.write(`未知参数：${unknown.join('、')}。用法：step tool usage [global] [json]\n`);
+    process.exit(1);
+  }
+  const { configureLogger } = await import('./utils/logger.js');
+  const { runToolUsageCommand } = await import('./session/toolUsageCommand.js');
+  const { resolve } = await import('node:path');
+  configureLogger({ mode: 'headless' });
+  const cwd = program.opts().cwd !== undefined ? resolve(program.opts().cwd) : process.cwd();
+  const res = await runToolUsageCommand({
+    cwd,
+    scope: tokens.includes('global') ? 'global' : 'cwd',
+    format: tokens.includes('json') ? 'json' : 'table',
+  });
+  process.stdout.write(res.stdout);
+  process.exit(res.code);
+}
+
+// step cache [global] [json]：只读缓存存活率统计，不创建 provider、不访问模型 API。
+// 数据源是 model.usage 事件的 cacheMissReason 字段，需要升级后产生的新会话才有。
+if (args0 === 'cache') {
+  const tokens = program.args.slice(1);
+  const unknown = tokens.filter((a) => a !== 'global' && a !== 'json');
+  if (unknown.length > 0) {
+    process.stderr.write(`未知参数：${unknown.join('、')}。用法：step cache [global] [json]\n`);
+    process.exit(1);
+  }
+  const { configureLogger } = await import('./utils/logger.js');
+  const { runCacheCommand } = await import('./session/cacheCommand.js');
+  const { resolve } = await import('node:path');
+  configureLogger({ mode: 'headless' });
+  const cwd = program.opts().cwd !== undefined ? resolve(program.opts().cwd) : process.cwd();
+  const res = await runCacheCommand({
+    cwd,
+    scope: tokens.includes('global') ? 'global' : 'cwd',
+    format: tokens.includes('json') ? 'json' : 'table',
+  });
+  process.stdout.write(res.stdout);
+  process.exit(res.code);
+}
+
 // step update：SEA 自更新（GitHub Release 下载 + sha256 校验 + 冒烟 + 替换重启）。
 // --check 只查不装；--force 绕过禁用环境变量。动态 import：--help 路径不加载本模块。
 if (args0 === 'update') {
@@ -146,6 +218,18 @@ if (args0 === 'update') {
   process.exit(res.status === 'error' ? 1 : res.status === 'source-install' ? 2 : 0);
 }
 
-// 其余所有命令（-p / -r / -c / sessions / subagents / 交互 TUI / ACP）→ 动态加载完整应用
-const { runApp } = await import('./cli-app.js');
-await runApp(program);
+if ((program.opts().acp === true || program.opts().rpc === true) && args0 !== 'sessions' && args0 !== 'subagents') {
+  const { runAcp } = await import('./acp/entry.js');
+  try {
+    const options = program.opts();
+    if (options.acp && options.rpc) throw new Error('--acp 与 --rpc 只能选择一个');
+    await runAcp(options, options.rpc ? 'native' : 'acp');
+    process.exit(0);
+  } catch (error) {
+    process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
+    process.exitCode = 1;
+  }
+} else {
+  const { runApp } = await import('./cli-app.js');
+  await runApp(program);
+}

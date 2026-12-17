@@ -179,14 +179,23 @@ const MEM_SAMPLE_INTERVAL_MS = 60_000;
 function startMemorySampling(dir: string): void {
   const sample = (): void => {
     const m = process.memoryUsage();
+    const heapUsedMB = Math.round(m.heapUsed / 1048576);
+    const heapTotalMB = Math.round(m.heapTotal / 1048576);
+    const rssMB = Math.round(m.rss / 1048576);
     appendRecord(dir, {
       ts: new Date().toISOString(),
       ev: 'mem',
       pid: process.pid,
-      rssMB: Math.round(m.rss / 1048576),
-      heapUsedMB: Math.round(m.heapUsed / 1048576),
-      heapTotalMB: Math.round(m.heapTotal / 1048576),
+      rssMB,
+      heapUsedMB,
+      heapTotalMB,
     });
+    // 内存高水位主动防御：当已用堆超过 1200MB 或占总堆 85% 以上时尝试 gc 止血
+    if (heapUsedMB > 1200 || (heapTotalMB > 500 && m.heapUsed / m.heapTotal > 0.85)) {
+      if (typeof globalThis.gc === 'function') {
+        try { globalThis.gc(); } catch { /* 静默 */ }
+      }
+    }
   };
   const timer = setInterval(sample, MEM_SAMPLE_INTERVAL_MS);
   timer.unref();

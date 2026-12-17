@@ -29,6 +29,11 @@ export interface SystemParts {
   sessionContext: string;
 }
 
+/** 按固定顺序合并会话启动上下文，空段不产生多余空行。 */
+export function composeSessionContext(hookContext: string, pluginContext: string): string {
+  return [hookContext, pluginContext].filter((part) => part !== '').join('\n\n');
+}
+
 /** 按固定段序拼装 system。空段不产生多余空行。 */
 export function composeSystem(parts: SystemParts): string {
   let out = parts.prefix + parts.skills + parts.subagents;

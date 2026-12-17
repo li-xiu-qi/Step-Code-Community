@@ -71,24 +71,28 @@ describe('Transcript 冻结前缀', () => {
     expect(calls.reduce((s, c) => s + c.n, 0)).toBe(4);
   });
 
-  it('非尾块回填：前缀失效，全部块重渲', () => {
+  it('非尾块回填只重算从变更处开始的历史', () => {
     const t = new Transcript();
     t.push(note('a')); t.push(note('b')); t.push(note('c')); t.push(note('d'));
     t.render(W);
     calls = [];
-    t.update(0, note('a2')); // 改非尾块
-    t.render(W);
-    expect(calls.reduce((s, c) => s + c.n, 0)).toBe(4);
+    t.update(2, note('new content'));
+    const output = t.render(W).join('\n');
+    expect(calls).toEqual([{ key: 'new content', n: 1 }, { key: 'd', n: 1 }]);
+    expect(output).toContain('new content');
   });
 
-  it('push 新块：结构变化使前缀失效', () => {
+  it('连续 push 只把新的历史块纳入前缀，并保留原有输出', () => {
     const t = new Transcript();
     t.push(note('a')); t.push(note('b')); t.push(note('c')); t.push(note('d'));
-    t.render(W);
+    const original = t.render(W).slice();
     calls = [];
     t.push(note('e'));
-    t.render(W);
-    expect(calls.reduce((s, c) => s + c.n, 0)).toBe(5);
+    t.push(note('f'));
+    const lines = t.render(W);
+    expect(calls).toEqual([{ key: 'd', n: 1 }, { key: 'e', n: 1 }, { key: 'f', n: 1 }]);
+    expect(lines.slice(0, original.length)).toEqual(original);
+    expect(lines.join('\n')).toContain('f');
   });
 
   it('reset 后前缀重建，内容为最新', () => {

@@ -19,8 +19,46 @@ import { formatCount, formatDuration } from '../chat/duration.js';
 import { t } from '../i18n.js';
 import { getLocale } from '../i18n.js';
 
-/** `/tasks` 的文本清单。 */
-export function formatTaskList(tasks: readonly BackgroundTask[], now: number): string {
+/**
+ * `/id` 的文本：当前会话 id + 可直接粘贴的恢复命令。
+ *
+ * 为什么要有这条命令：id 在 `/usage`、`/export-debug-zip`、`/resume` 里都要用，
+ * 但之前没有任何地方能拿到它——`/resume` 无参会打开选择器（拿到的是别的会话），
+ * `/sessions` 是它的别名。想看自己的 id 只能翻 `~/.step-code/sessions/` 目录，
+ * 而目录名是 cwd 的 sha1 前 16 位，还得再猜一次。
+ *
+ * 只打 id 不够用：真正要做的事是「在新终端接着这个会话」，所以把完整命令一起给出来。
+ * 分行而不是一行，是为了让复制 id 和复制命令互不干扰（终端按行选择）。
+ *
+ * **恢复命令必须带 cwd**：会话按工作目录分桶存（`<baseDir>/<sha1(cwd)>/<id>.json`），
+ * `store.resume(cwd, id)` 只在该 cwd 的桶里找。换目录执行 `step -r <id>` 会找不到
+ * 并静默新建一个空会话——这是最容易踩的坑，所以命令里显式写 `-C`。
+ */
+export function formatSessionId(info: {
+  id: string;
+  cwd: string;
+  name?: string | undefined;
+  title?: string | undefined;
+  forkedFrom?: string | undefined;
+  parentId?: string | undefined;
+}): string {
+  const display =
+    (info.name !== undefined && info.name.trim() !== '' ? info.name.trim() : undefined) ??
+    (info.title !== undefined && info.title.trim() !== '' ? info.title.trim() : undefined);
+  // 路径含空格或引号时要加引号，否则粘到终端里会被拆成两个参数。
+  const cwdArg = /[\s"]/.test(info.cwd) ? `"${info.cwd.replace(/"/g, '\\"')}"` : info.cwd;
+  const lines = [
+    display !== undefined ? `会话：${display}` : '会话（未命名）',
+    `id：${info.id}`,
+    `恢复：step -C ${cwdArg} -r ${info.id}`,
+  ];
+  // fork 来源值得带上：排查「这个会话是从哪分出来的」时不用再翻快照。
+  if (info.forkedFrom !== undefined) lines.push(`分叉自：${info.forkedFrom}`);
+  if (info.parentId !== undefined) lines.push(`父会话：${info.parentId}`);
+  return lines.join('\n');
+}
+
+/** `/tasks` 的文本清单。 */export function formatTaskList(tasks: readonly BackgroundTask[], now: number): string {
   if (tasks.length === 0) return t('commandText.tasks.empty');
   const order: Record<string, number> = { running: 0, failed: 1, completed: 2, killed: 3 };
   const sorted = [...tasks].sort((a, b) => {

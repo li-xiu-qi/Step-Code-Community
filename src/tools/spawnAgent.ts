@@ -165,7 +165,7 @@ export const spawnAgentTool: ToolDef<z.infer<typeof schema>> = {
     const subagentType = input.subagent_type ?? 'general';
     const prompt = input.prompt ?? '';
 
-    if (input.run_in_background === true) {
+    if (input.run_in_background ?? ctx.preferBackgroundSubagents) {
       if (ctx.background === undefined) {
         return fail('当前上下文不支持后台任务。');
       }

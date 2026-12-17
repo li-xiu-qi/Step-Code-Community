@@ -425,21 +425,28 @@ export function encodeSixel(
 export function detectImageProtocol(): 'sixel' | 'halfblock' {
   const override = process.env.STEP_CODE_IMAGE_PROTOCOL;
   if (override === 'sixel' || override === 'halfblock' || override === 'off') return override === 'off' ? 'halfblock' : override;
-  if (process.env.WT_SESSION === undefined) return 'halfblock';
+  const session = process.env.WT_SESSION;
+  if (session === undefined) return 'halfblock';
+  if (windowsTerminalProtocol?.session === session) return windowsTerminalProtocol.protocol;
+  // render() 会随图片和终端宽度变化触发，终端版本在同一会话内只查一次。
+  let protocol: 'sixel' | 'halfblock' = 'sixel';
   try {
     const r = spawnSync('wt.exe', ['--version'], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] });
     if (r.error === undefined && r.status === 0 && typeof r.stdout === 'string') {
       const m = /(\d+)\.(\d+)/.exec(r.stdout);
       if (m !== null) {
         const minor = Number.parseInt(m[2]!, 10);
-        return minor >= 22 ? 'sixel' : 'halfblock';
+        if (minor < 22) protocol = 'halfblock';
       }
     }
   } catch {
     // 查询失败按下面默认处理
   }
-  return 'sixel';
+  windowsTerminalProtocol = { session, protocol };
+  return protocol;
 }
+
+let windowsTerminalProtocol: { session: string; protocol: 'sixel' | 'halfblock' } | undefined;
 
 /**
  * 缩略图占格计算：转录区里的小图尺寸（点击才进预览看大图）。

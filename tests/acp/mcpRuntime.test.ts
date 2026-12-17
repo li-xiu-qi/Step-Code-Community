@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -19,8 +21,6 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const REPO_ROOT = resolve(process.cwd());
 const DIST_MAIN = join(REPO_ROOT, 'dist', 'main.js');
-const LLM_PORT = 18091;
-const API_PORT = 19091;
 
 const SKILL_MARKER = 'FIXTURE-SKILL-BODY';
 const MCP_MARKER = 'FIXTURE-OK';
@@ -120,7 +120,10 @@ describe('ACP agent 循环（skill + MCP + 白名单）', () => {
         }
       });
     });
-    await new Promise<void>((r) => llm.listen(LLM_PORT, '127.0.0.1', r));
+    const listening = once(llm, 'listening');
+    llm.listen(0, '127.0.0.1');
+    await listening;
+    const llmPort = (llm.address() as AddressInfo).port;
 
     // 工作区：config.toml（白名单含 deferred 的 mcp__fixture__echo，不含 read_file）
     // + mcp.json（夹具 server）+ 项目级 skill。
@@ -131,7 +134,7 @@ describe('ACP agent 循环（skill + MCP + 白名单）', () => {
       join(stepDir, 'config.toml'),
       [
         'provider = "openai"',
-        `base_url = "http://127.0.0.1:${LLM_PORT}/v1"`,
+        `base_url = "http://127.0.0.1:${llmPort}/v1"`,
         'model = "fixture-model"',
         'enabled_tools = ["skill", "tool_search", "mcp__fixture__echo"]',
         '',
@@ -222,13 +225,13 @@ describe('ACP agent 循环（skill + MCP + 白名单）', () => {
           continue;
         }
         if (msg.method === 'session/update') {
-          const p = msg.params ?? {};
+          const p = msg.params?.update ?? {};
           if (p.sessionUpdate === 'agent_message_chunk' && typeof p.content?.text === 'string') {
             fullText += p.content.text;
           } else if (p.sessionUpdate === 'tool_call') {
             events.push({ kind: 'tool_call', title: p.title, rawInput: p.rawInput });
           } else if (p.sessionUpdate === 'tool_call_update') {
-            const text = (p.content ?? []).map((b: any) => (b.type === 'text' ? b.text : '')).join('');
+            const text = (p.content ?? []).map((b: any) => (b.type === 'content' && b.content.type === 'text' ? b.content.text : '')).join('');
             events.push({ kind: 'tool_result', status: p.status, text });
           }
         }

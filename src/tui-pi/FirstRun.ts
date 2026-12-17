@@ -1,14 +1,12 @@
 /**
- * 首次运行引导（pi-tui 版）。
+ * 首次运行与主动初始化配置引导（pi-tui 版）。
  *
- * 与 Ink 版 `FirstRunSetup.tsx` 同一流程与同一落盘语义：
- * 选接入方式 → （自定义时）输 base_url → 粘贴 key → 选默认模型 → 完成。
+ * 流程：选接入方式 → （自定义时）输 base_url → 粘贴 API key → 只读 /models 连通性校验
+ *       → 选默认模型（或输入自定义模型 ID）→ 汇总确认 → 统一落盘。
  *
- * 落盘动作逐条对齐 Ink 版，这里不重新设计：
- * - key 步骤确认时写 `[providers.<渠道>]` 的 base_url 与 api_key；
- * - model 步骤确认时写 `[models.<别名>]` 并把顶层 model 设成该别名。
- *   第二步不能省：顶层 model 是别名，别名必须指向 [models.*] 段，否则会出现
- *   「配了 A 渠道但默认模型走 B 渠道」。
+ * 落盘动作全部延后至确认步骤执行，避免中途 Esc 取消时留下半截配置：
+ * - 写入 `[providers.<渠道>]` 的 base_url 与 api_key；
+ * - 写入 `[models.<别名>]` 并将顶层 model 指向该别名。
  *
  * 全程只开一个 TuiAltScreen，步骤之间换内容而不是换屏：alt 屏接管 stdin 与光标，
  * 多个屏并存会争输入。
@@ -20,6 +18,8 @@ import { t } from '../i18n.js';
 import { Banner, askLine, showPicker } from './pickers.js';
 import { c } from './theme.js';
 
+export type FirstRunMode = 'firstRun' | 'init';
+
 export type FirstRunResult =
   | { kind: 'configured'; apiKey: string; provider: string; model: string }
   /**
@@ -30,23 +30,33 @@ export type FirstRunResult =
   | { kind: 'docs'; url: string }
   | { kind: 'cancel' };
 
-interface ProviderOption {
+export interface PresetModelOption {
+  alias: string;
+  modelId: string;
+  displayName: string;
+  maxContext?: number;
+}
+
+export interface ProviderOption {
   /** 写进 [providers.<name>] 的渠道名。 */
   name: string;
   /** 显示名的 i18n key。存 key 而非文案：模块级常量在 import 时求值会把语言固化。 */
   labelKey: string;
   baseUrl: string;
-  models: { alias: string; modelId: string; displayName: string }[];
+  models: PresetModelOption[];
 }
 
-const PROVIDER_OPTIONS: ProviderOption[] = [
+export const PROVIDER_OPTIONS: ProviderOption[] = [
   {
     name: 'stepfun-plan',
     labelKey: 'firstRun.optionPlan',
     baseUrl: 'https://api.stepfun.com/step_plan/v1',
     models: [
-      { alias: 'router', modelId: 'step-router-v1', displayName: 'Step Router V1' },
-      { alias: 'step37', modelId: 'step-3.7-flash', displayName: 'Step 3.7 Flash' },
+      { alias: 'step5-official', modelId: 'step-5', displayName: 'Step 5 (Official)', maxContext: 300000 },
+      { alias: 'step5', modelId: 'step-5-preview', displayName: 'Step 5 Preview', maxContext: 300000 },
+      { alias: 'step37-flash', modelId: 'step-3.7-flash', displayName: 'Step 3.7 Flash', maxContext: 262144 },
+      { alias: 'step35-flash', modelId: 'step-3.5-flash-2603', displayName: 'Step 3.5 Flash 2603', maxContext: 262144 },
+      { alias: 'router', modelId: 'step-router-v1', displayName: 'Step Router V1', maxContext: 262144 },
     ],
   },
   {
@@ -54,69 +64,186 @@ const PROVIDER_OPTIONS: ProviderOption[] = [
     labelKey: 'firstRun.optionApi',
     baseUrl: 'https://api.stepfun.com/v1',
     models: [
-      { alias: 'step37', modelId: 'step-3.7-flash', displayName: 'Step 3.7 Flash' },
-      { alias: 'step35', modelId: 'step-3.5-flash-2603', displayName: 'Step 3.5 Flash 2603' },
+      { alias: 'step37', modelId: 'step-3.7-flash', displayName: 'Step 3.7 Flash', maxContext: 262144 },
+      { alias: 'step35', modelId: 'step-3.5-flash-2603', displayName: 'Step 3.5 Flash 2603', maxContext: 262144 },
     ],
   },
   { name: 'custom', labelKey: 'firstRun.optionCustom', baseUrl: 'https://', models: [] },
 ];
 
 const DOCS_VALUE = '__docs__';
-const DOCS_URL =
+export const FIRST_RUN_DOCS_URL =
   'https://github.com/li-xiu-qi/Step-Code-Community/blob/step-code-community/docs/zh/quickstart.md#2-%E9%85%8D%E7%BD%AE-api-key';
 /** 自定义渠道的模型别名与默认上下文窗口。 */
 const CUSTOM_ALIAS = 'custom';
 const DEFAULT_MAX_CONTEXT = 262144;
+const VERIFY_TIMEOUT_MS = 10_000;
 
-/** 屏幕上方的静态说明区（标题 + 已选信息）。 */
+export type KeyVerifyResult =
+  | { ok: true; modelCount: number }
+  | { ok: false; reason: 'auth' | 'quota' | 'network' | 'http'; status?: number; detail: string };
+
+/** 对 API key 做脱敏预览，避免完整密钥出现在终端屏幕。 */
+export function maskApiKey(apiKey: string): string {
+  if (apiKey.length <= 8) return '****';
+  return `${apiKey.slice(0, 4)}...${apiKey.slice(-4)}`;
+}
+
 /**
- * 跑一遍引导。返回 configured 时配置已落盘，调用方只需重载配置。
+ * 只读探测 `<baseUrl>/models`，确认 API key 与端点基本可用。
+ * 不打印、不返回密钥原文；超时或网络异常统一归类为 network。
+ */
+export async function verifyApiKeyConnectivity(
+  baseUrl: string,
+  apiKey: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<KeyVerifyResult> {
+  const normalizedBase = baseUrl.trim().replace(/\/+$/, '');
+  const endpoint = `${normalizedBase}/models`;
+  try {
+    const res = await fetchImpl(endpoint, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
+    });
+    if (res.ok) {
+      let modelCount = 0;
+      try {
+        const body = (await res.json()) as { data?: unknown[] };
+        if (Array.isArray(body?.data)) modelCount = body.data.length;
+      } catch {
+        // 某些兼容网关 /models 返回非标准 JSON，2xx 仍视为鉴权连通
+      }
+      return { ok: true, modelCount };
+    }
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, reason: 'auth', status: res.status, detail: `HTTP ${res.status}` };
+    }
+    if (res.status === 402) {
+      return { ok: false, reason: 'quota', status: res.status, detail: `HTTP ${res.status}` };
+    }
+    return { ok: false, reason: 'http', status: res.status, detail: `HTTP ${res.status}` };
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    // 防御性脱敏：防止异常消息里偶发包含密钥
+    const safe = apiKey.length > 0 ? raw.split(apiKey).join('***') : raw;
+    return { ok: false, reason: 'network', detail: safe };
+  }
+}
+
+function formatVerifyError(res: Extract<KeyVerifyResult, { ok: false }>): string {
+  switch (res.reason) {
+    case 'auth':
+      return t('firstRun.verifyErrAuth', { status: res.status ?? 401 });
+    case 'quota':
+      return t('firstRun.verifyErrQuota', { status: res.status ?? 402 });
+    case 'network':
+      return t('firstRun.verifyErrNetwork', { detail: res.detail });
+    case 'http':
+      return t('firstRun.verifyErrHttp', { status: res.status ?? 500 });
+  }
+}
+
+export interface FirstRunWizardIO {
+  setBanner: (...extra: string[]) => void;
+  pick: (opts: {
+    title: string;
+    subtitle?: string;
+    hint?: string;
+    items: { value: string; label: string; description?: string }[];
+  }) => Promise<string | null>;
+  ask: (placeholder: string, initialValue?: string, hint?: string) => Promise<string | null>;
+  verify: (baseUrl: string, apiKey: string) => Promise<KeyVerifyResult>;
+  save: (payload: {
+    provider: string;
+    baseUrl: string;
+    apiKey: string;
+    alias: string;
+    modelId: string;
+    displayName: string;
+    maxContext: number;
+  }) => void;
+}
+
+/**
+ * 跑一遍交互式配置引导。返回 configured 时配置已落盘，调用方只需重载配置。
  *
  * 步骤流转用循环而不是递归：Esc 回退是常态路径（用户想改上一步的选择），
  * 递归实现会让回退变成栈增长。
  */
-export async function runFirstRunPi(): Promise<FirstRunResult> {
+export async function runFirstRunPi(options: { mode?: FirstRunMode } = {}): Promise<FirstRunResult> {
+  const mode = options.mode ?? 'firstRun';
+  const titleText = mode === 'init' ? t('firstRun.initTitle') : t('firstRun.title');
   const tui = new TuiAltScreen(new ProcessTerminal(), undefined, undefined, {
     mouse: true,
   });
   const banner = new Banner();
-  banner.setLines([c.accent(t('firstRun.title')), '']);
+  banner.setLines([c.accent(titleText), '']);
   tui.addChild(banner);
   tui.start();
   tui.requestRender();
   try {
-    return await wizard(tui, banner);
+    return await runFirstRunWizard(createTuiIO(tui, banner, titleText), mode);
   } finally {
     tui.stop();
   }
 }
 
-async function wizard(tui: TUI, banner: Banner): Promise<FirstRunResult> {
+function createTuiIO(tui: TUI, banner: Banner, titleText: string): FirstRunWizardIO {
+  return {
+    setBanner: (...extra: string[]) => {
+      banner.setLines([c.accent(titleText), ...extra, '']);
+      tui.requestRender();
+    },
+    pick: (opts) => showPicker(tui, opts),
+    ask: (placeholder, initialValue, hint) => askLine(tui, placeholder, initialValue, hint),
+    verify: (baseUrl, apiKey) => verifyApiKeyConnectivity(baseUrl, apiKey),
+    save: ({ provider, baseUrl, apiKey, alias, modelId, displayName, maxContext }) => {
+      saveProviderKey(provider, 'base_url', baseUrl);
+      saveProviderKey(provider, 'api_key', apiKey);
+      saveModelAlias(alias, {
+        provider,
+        model: modelId,
+        max_context_size: maxContext,
+        display_name: displayName,
+      });
+      saveDefaultModel(alias);
+    },
+  };
+}
+
+/** 纯逻辑向导状态机（通过 IO 注入，便于 vitest 全路径单测）。 */
+export async function runFirstRunWizard(
+  io: FirstRunWizardIO,
+  mode: FirstRunMode = 'firstRun',
+): Promise<FirstRunResult> {
   let chosen: ProviderOption | null = null;
   let apiKey = '';
-  let selectedModel: { alias: string; modelId: string; displayName: string } | null = null;
+  let keyStatusBanner = t('firstRun.keyReady');
+  let selectedModel: PresetModelOption | null = null;
   let step: 'select' | 'baseUrl' | 'key' | 'model' | 'confirm' = 'select';
 
-  const setBanner = (...extra: string[]): void => {
-    banner.setLines([c.accent(t('firstRun.title')), ...extra, '']);
-    tui.requestRender();
-  };
+  const titleText = mode === 'init' ? t('firstRun.initTitle') : t('firstRun.title');
+  const hintText = mode === 'init' ? t('firstRun.initHint') : t('firstRun.hint');
 
   for (;;) {
     if (step === 'select') {
-      setBanner();
-      const picked = await showPicker(tui, {
-        title: t('firstRun.title'),
-        subtitle: t('firstRun.hint'),
+      io.setBanner();
+      const picked = await io.pick({
+        title: titleText,
+        subtitle: hintText,
         items: [
           ...PROVIDER_OPTIONS.map((o) => ({ value: o.name, label: t(o.labelKey), description: o.baseUrl })),
-          { value: DOCS_VALUE, label: t('firstRun.optionDocs'), description: DOCS_URL },
+          { value: DOCS_VALUE, label: t('firstRun.optionDocs'), description: FIRST_RUN_DOCS_URL },
         ],
       });
       if (picked === null) return { kind: 'cancel' };
       if (picked === DOCS_VALUE) {
         // 文档出口：不落盘，退出后由 cli 打印链接（stderr 在 tui.stop 之后才可靠）
-        return { kind: 'docs', url: DOCS_URL };
+        return { kind: 'docs', url: FIRST_RUN_DOCS_URL };
       }
       chosen = { ...PROVIDER_OPTIONS.find((o) => o.name === picked)! };
       step = chosen.name === 'custom' ? 'baseUrl' : 'key';
@@ -124,8 +251,8 @@ async function wizard(tui: TUI, banner: Banner): Promise<FirstRunResult> {
     }
 
     if (step === 'baseUrl') {
-      setBanner(c.dim(t('firstRun.confirmProvider', { label: chosen!.name })), c.accent(t('firstRun.baseUrlTitle')));
-      const url = await askLine(tui, t('firstRun.baseUrlHint'), 'https://', t('firstRun.pasteEscHint'));
+      io.setBanner(c.dim(t('firstRun.confirmProvider', { label: chosen!.name })), c.accent(t('firstRun.baseUrlTitle')));
+      const url = await io.ask(t('firstRun.baseUrlHint'), chosen!.baseUrl, t('firstRun.pasteEscHint'));
       if (url === null) {
         step = 'select';
         continue;
@@ -137,99 +264,119 @@ async function wizard(tui: TUI, banner: Banner): Promise<FirstRunResult> {
     }
 
     if (step === 'key') {
-      setBanner(
+      io.setBanner(
         c.dim(
           `${t('firstRun.confirmProvider', { label: chosen!.name })} · ${t('firstRun.confirmBaseUrl', { url: chosen!.baseUrl })}`,
         ),
         c.accent(t('firstRun.pasteTitle')),
       );
-      const key = await askLine(tui, t('firstRun.pasteHint'), undefined, t('firstRun.pasteEscHint'));
+      const key = await io.ask(t('firstRun.pasteHint'), undefined, t('firstRun.pasteEscHint'));
       if (key === null) {
         step = chosen!.name === 'custom' ? 'baseUrl' : 'select';
         continue;
       }
       if (key.trim() === '') continue;
       apiKey = key.trim();
-      // 渠道段先落盘：模型别名在下一步写
-      saveProviderKey(chosen!.name, 'base_url', chosen!.baseUrl);
-      saveProviderKey(chosen!.name, 'api_key', apiKey);
-      step = 'model';
+
+      // 先做只读 /models 连通性校验，暂不写盘；失败时允许重试或忽略继续
+      const normalizedUrl = chosen!.baseUrl.trim().replace(/\/+$/, '');
+      io.setBanner(
+        c.dim(`${t('firstRun.confirmProvider', { label: chosen!.name })} · ${t('firstRun.confirmBaseUrl', { url: chosen!.baseUrl })}`),
+        c.accent(t('firstRun.verifying', { url: normalizedUrl })),
+      );
+      const verifyRes = await io.verify(chosen!.baseUrl, apiKey);
+      if (verifyRes.ok) {
+        keyStatusBanner =
+          verifyRes.modelCount > 0 ? t('firstRun.verifyOk', { count: verifyRes.modelCount }) : t('firstRun.keySaved');
+        step = 'model';
+        continue;
+      }
+
+      const errText = formatVerifyError(verifyRes);
+      io.setBanner(
+        c.dim(`${t('firstRun.confirmProvider', { label: chosen!.name })} · ${t('firstRun.confirmBaseUrl', { url: chosen!.baseUrl })}`),
+        c.warn(errText),
+      );
+      const decision = await io.pick({
+        title: t('firstRun.verifyFailedTitle'),
+        subtitle: errText,
+        items: [
+          { value: 'retry', label: t('firstRun.verifyRetry'), description: t('firstRun.verifyRetryDesc') },
+          { value: 'ignore', label: t('firstRun.verifyIgnore'), description: t('firstRun.verifyIgnoreDesc') },
+        ],
+      });
+      if (decision === 'ignore') {
+        keyStatusBanner = t('firstRun.keyReady');
+        step = 'model';
+      }
+      // retry 或 Esc：留在 key 步骤重新输入
       continue;
     }
 
-    // step === 'model'
-    setBanner(
-      c.dim(`${t('firstRun.confirmProvider', { label: chosen!.name })} · ${t('firstRun.keySaved')}`),
-      c.accent(t('firstRun.customModelTitle')),
-    );
-    if (chosen!.models.length === 0) {
-      const modelId = await askLine(tui, t('firstRun.customModelHint'), undefined, t('firstRun.pasteEscHint'));
-      if (modelId === null) {
+    if (step === 'model') {
+      io.setBanner(
+        c.dim(`${t('firstRun.confirmProvider', { label: chosen!.name })} · ${keyStatusBanner}`),
+        c.accent(chosen!.models.length === 0 ? t('firstRun.customModelTitle') : t('firstRun.modelTitle')),
+      );
+      if (chosen!.models.length === 0) {
+        const modelId = await io.ask(t('firstRun.customModelHint'), undefined, t('firstRun.pasteEscHint'));
+        if (modelId === null) {
+          step = 'key';
+          continue;
+        }
+        if (modelId.trim() === '') continue;
+        selectedModel = {
+          alias: CUSTOM_ALIAS,
+          modelId: modelId.trim(),
+          displayName: modelId.trim(),
+          maxContext: DEFAULT_MAX_CONTEXT,
+        };
+        step = 'confirm';
+        continue;
+      }
+      const picked = await io.pick({
+        title: t('firstRun.modelTitle'),
+        subtitle: t('firstRun.modelHint'),
+        hint: t('firstRun.modelEscHint'),
+        items: chosen!.models.map((m) => ({ value: m.alias, label: m.displayName, description: m.modelId })),
+      });
+      if (picked === null) {
         step = 'key';
         continue;
       }
-      if (modelId.trim() === '') continue;
-      saveModelAlias(CUSTOM_ALIAS, {
-        provider: chosen!.name,
-        model: modelId.trim(),
-        max_context_size: DEFAULT_MAX_CONTEXT,
-        display_name: modelId.trim(),
-      });
-      saveDefaultModel(CUSTOM_ALIAS);
-      return { kind: 'configured', apiKey, provider: chosen!.name, model: CUSTOM_ALIAS };
-    }
-    const picked = await showPicker(tui, {
-      title: t('firstRun.modelTitle'),
-      subtitle: t('firstRun.modelHint'),
-      hint: t('firstRun.modelEscHint'),
-      items: chosen!.models.map((m) => ({ value: m.alias, label: m.displayName, description: m.modelId })),
-    });
-    if (picked === null) {
-      step = 'key';
+      const model = chosen!.models.find((m) => m.alias === picked)!;
+      selectedModel = { ...model };
+      step = 'confirm';
       continue;
     }
-    const model = chosen!.models.find((m) => m.alias === picked)!;
-    // 记住选择，不立即落盘——到 confirm 步骤确认后再统一保存
-    selectedModel = { alias: model.alias, modelId: model.modelId, displayName: model.displayName };
-    step = 'confirm';
-    continue;
 
-  // confirm 步骤：汇总所有选择让用户最后核对一遍，确认后才落盘
-  if (step === 'confirm') {
-    const masked = apiKey.slice(0, 4) + '...' + apiKey.slice(-4);
-    setBanner(
+    // step === 'confirm'：汇总所有选择让用户核对一遍，确认后统一落盘
+    const masked = maskApiKey(apiKey);
+    io.setBanner(
       c.ok(t('firstRun.confirmTitle')),
       c.dim(t('firstRun.confirmProvider', { label: chosen!.name })),
       c.dim(t('firstRun.confirmBaseUrl', { url: chosen!.baseUrl })),
       c.dim(t('firstRun.confirmKey', { key: masked })),
-      c.dim(t('firstRun.confirmModel', { model: selectedModel!.displayName })),
+      c.dim(t('firstRun.confirmModel', { model: `${selectedModel!.displayName} (${selectedModel!.modelId})` })),
       '',
     );
-    const answer = await askLine(tui, t('firstRun.confirmHint'), undefined, t('firstRun.confirmEscHint'));
+    const answer = await io.ask(t('firstRun.confirmHint'), undefined, t('firstRun.confirmEscHint'));
     if (answer !== null) {
-      const trimmed = answer!.trim().toLowerCase();
+      const trimmed = answer.trim().toLowerCase();
       if (trimmed === 'y' || trimmed === '') {
-        // 确认落盘
-        const model = selectedModel!;
-        saveModelAlias(model.alias, {
+        io.save({
           provider: chosen!.name,
-          model: model.modelId,
-          max_context_size: DEFAULT_MAX_CONTEXT,
-          display_name: model.displayName,
+          baseUrl: chosen!.baseUrl,
+          apiKey,
+          alias: selectedModel!.alias,
+          modelId: selectedModel!.modelId,
+          displayName: selectedModel!.displayName,
+          maxContext: selectedModel!.maxContext ?? DEFAULT_MAX_CONTEXT,
         });
-        saveDefaultModel(model.alias);
-        return { kind: 'configured', apiKey, provider: chosen!.name, model: model.alias };
+        return { kind: 'configured', apiKey, provider: chosen!.name, model: selectedModel!.alias };
       }
     }
     // answer === null（Esc）或非 y 非空 → 返回模型选择步骤
     step = 'model';
-    continue;
   }
 }
-}
-
-/** 单行输入。Enter 提交，Esc 返回 null（调用方决定回退到哪一步）。
- *
- * 用 Editor 而不是 Input：Editor 支持 bracketed paste，而 key 这一步几乎总是粘贴进来的
- * （手打 API key 不现实），Input 对粘贴的处理是逐字符插入，长 key 会明显卡顿。
- */

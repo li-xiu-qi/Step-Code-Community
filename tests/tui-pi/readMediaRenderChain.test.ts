@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Jimp } from 'jimp';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { executeTool } from '../../src/tools/index.js';
 import { AttachmentStore } from '../../src/session/attachments.js';
 import { decodePNG, rehydrateToolImages } from '../../src/tui-pi/imageBlock.js';
@@ -40,6 +40,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
   rmSync(sessionsDir, { recursive: true, force: true });
 });
@@ -75,6 +76,7 @@ describe('read_media → UI 渲染链路', () => {
   });
 
   it('还原后的图进 tool 块渲染的是 sixel 缩略图而非降级行，且命中区域可取回', async () => {
+    vi.stubEnv('STEP_CODE_IMAGE_PROTOCOL', 'sixel');
     const name = await noisePng(300, 150, 'mid.png');
     const result = await executeTool('read_media', { path: name }, ctx);
     const delivered = result.images![0]!;

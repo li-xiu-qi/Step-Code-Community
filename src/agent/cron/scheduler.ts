@@ -30,7 +30,7 @@ export interface CronJobSnapshot {
 export const CRON_STALE_MS = 7 * 24 * 3600 * 1000;
 
 /** 触发回调（把 prompt 注入主会话）。 */
-export type CronFireHandler = (job: CronJob, coalescedCount: number) => void;
+export type CronFireHandler = (job: CronJob, coalescedCount: number, next: Date | null) => void;
 
 /** 任务表变更回调（持久化装配层用）：create / delete 后调用。 */
 export type CronJobChangeHandler = (kind: 'create' | 'delete', job: CronJob) => void;
@@ -73,9 +73,9 @@ export class CronScheduler {
     const next = nextFireAfter(spec, new Date());
     if (next === null) throw new Error('该 cron 表达式在可预见时间内不会触发。');
     const job: CronJob = { id: nextId(), cron, prompt, recurring, nextFireAt: next, createdAt: Date.now(), spec, sessionId: this.sessionId };
+    this.onJobChange?.('create', job);
     this.jobs.set(job.id, job);
     this.ensureTimer();
-    this.onJobChange?.('create', job);
     return job;
   }
 
@@ -85,8 +85,8 @@ export class CronScheduler {
 
   delete(id: string): boolean {
     const job = this.jobs.get(id);
+    if (job !== undefined) this.onJobChange?.('delete', job);
     const ok = this.jobs.delete(id);
-    if (ok && job !== undefined) this.onJobChange?.('delete', job);
     if (this.jobs.size === 0) this.stopTimer();
     return ok;
   }
@@ -113,7 +113,7 @@ export class CronScheduler {
   }
 
   private ensureTimer(): void {
-    if (this.timer !== null) return;
+    if (this.timer !== null || this.tickMs <= 0) return;
     this.timer = setInterval(() => this.tick(), this.tickMs);
     this.timer.unref?.();
   }
@@ -154,7 +154,7 @@ export class CronScheduler {
         coalesced += 1;
         next = nextFireAfter(job.spec, next);
       }
-      this.onFire(job, coalesced);
+      this.onFire(job, coalesced, next);
       if (job.recurring) {
         job.nextFireAt = next ?? new Date(now.getTime() + 60_000);
         if (next === null) this.jobs.delete(job.id);

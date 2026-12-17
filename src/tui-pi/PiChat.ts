@@ -98,6 +98,8 @@ import { historyToDisplayItems } from '../chat/historyReplay.js';
 import { planTurnEnd } from '../chat/turnEnd.js';
 import { formatDuration } from '../chat/duration.js';
 import { formatSubagentUsageSection, formatUsageByTime, formatUsageReport } from '../chat/usagePanel.js';
+import { formatCacheTtlReport } from '../chat/cacheTtlPanel.js';
+import { aggregateCacheTtl } from '../session/cacheTtlReport.js';
 import { parseThinkArgs, THINK_CHOICES, thinkLevelsOf, thinkStreamParam, type ThinkOverride } from '../chat/thinkCommand.js';
 import { scanFileIndex } from '../chat/fileIndex.js';
 import { applyCtrlB } from '../chat/ctrlB.js';
@@ -107,6 +109,7 @@ import {
   formatCronJobs,
   formatGoalPanel,
   formatMemoryList,
+  formatSessionId,
   formatTaskList,
   formatTeamStatus,
   NOT_WIRED,
@@ -124,7 +127,7 @@ import { generateContextReport } from '../chat/contextReport.js';
 import { contextTokenCacheKey } from '../chat/contextTokenCache.js';
 import { countContextTokens, type ContextTokenCounts } from '../provider/tokenCount.js';
 import { TableHoldback } from '../chat/tableHoldback.js';
-import { composeSystem } from '../chat/composeSystem.js';
+import { composeSessionContext, composeSystem } from '../chat/composeSystem.js';
 import { toAnthropicTools } from '../tools/index.js';
 import { InlineApproval, LineInputPrompt, PlanApproval, QuestionPrompt, type ApprovalOutcome, type PlanOutcome } from './prompts.js';
 import type { AskUserRequest, QuestionAnswers } from '../tools/askUser.js';
@@ -489,8 +492,17 @@ export class PiChat {
   /**
    * SessionStart hook 的 stdout。会话创建/恢复后触发一次，拼在 system 尾部（仅本进程生效）。
    * 此前整块没接：hook 配了也不会被执行，用户以为注入了上下文其实是空的。
+   * 与 plugin 启动 skill 分开保存，避免异步 hook 晚完成时覆盖同步注入。
    */
-  private sessionContext = '';
+  private sessionStartHookContext = '';
+  /** plugin 在会话启动时激活的 skill 正文。 */
+  private sessionStartPluginContext = '';
+  /** 首个模型请求前等待 SessionStart 完成，避免慢 hook 的首轮上下文缺失。 */
+  private sessionStartReady: Promise<void> = Promise.resolve();
+
+  private get sessionContext(): string {
+    return composeSessionContext(this.sessionStartHookContext, this.sessionStartPluginContext);
+  }
   /**
    * 补投通知的正文 → 已装配消息的映射。队列里存的是正文字符串（与用户消息同构，
    * 才能走同一条排空逻辑），但通知消息带 taskId 与 notificationId 幂等键，重新 stored
@@ -990,9 +1002,9 @@ export class PiChat {
     const engine = this.deps.hookEngineRef.current;
     if (engine !== undefined) {
       engine.setNoticeSink((m) => this.push({ kind: 'note', text: m }));
-      void engine.run('SessionStart', {}).then((r) => {
-        if (r.stdout !== '') this.sessionContext = r.stdout;
-      });
+      this.sessionStartReady = engine.run('SessionStart', {}).then((r) => {
+        if (r.stdout !== '') this.sessionStartHookContext = r.stdout;
+      }).catch(() => {});
     }
     // Plugin sessionStart skills：自动激活指定 skill 的 SKILL.md 内容
     if (this.deps.sessionStartSkills && this.deps.sessionStartSkills.length > 0) {
@@ -1004,7 +1016,7 @@ export class PiChat {
         }
       }
       if (skillParts.length > 0) {
-        this.sessionContext = (this.sessionContext ? this.sessionContext + '\n\n' : '') + skillParts.join('\n\n');
+        this.sessionStartPluginContext = skillParts.join('\n\n');
       }
     }
     // 启动对账：磁盘上 running 但无活进程的判 lost，已终态而通知未送达的补投。
@@ -2537,6 +2549,10 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
         else this.resumeSession(args);
         return;
 
+      case 'id':
+        this.push({ kind: 'note', text: formatSessionId(this.session) });
+        return;
+
       case 'rename': {
         // 内联单行输入（showPrompt 挂载），与审批三桥同一条路径；预填当前名，改几个字即可。
         const name = await this.showPrompt<string | null>(
@@ -2603,6 +2619,10 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
         return;
       }
 
+      case 'cache':
+        void this.showCacheTtl(args.trim() === 'global');
+        return;
+
       case 'context':
         void this.showContextReport();
         return;
@@ -2631,6 +2651,10 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
 
       case 'compact':
         await this.runCompact();
+        return;
+
+      case 'heapdump':
+        await this.runHeapdump();
         return;
 
       case 'export-debug-zip':
@@ -2691,6 +2715,10 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
 
       case 'team':
         await this.runTeam(args);
+        return;
+
+      case 'super':
+        await this.runSuperCommand(args);
         return;
 
       case 'handoff':
@@ -2902,6 +2930,71 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     } catch (e) {
       this.push({ kind: 'error', text: (e as Error).message });
     }
+  }
+
+  /**
+   * /super: Super Agent 全局调度与 Worker Fleet 大盘。
+   * 支持 /super status 查看活跃舰队，/super spawn <任务> 派发，/super inspect <id> 查看指定任务。
+   */
+  private async runSuperCommand(args: string): Promise<void> {
+    const parts = args.split(/\s+/).filter((x) => x !== '');
+    const sub = (parts[0] ?? '').toLowerCase();
+    const rest = parts.slice(1).join(' ').trim();
+    const cwd = this.deps.ctx.cwd;
+    const allAgents = this.deps.subagentStore.list(cwd);
+    const activeWorkers = allAgents.filter((m) => m.status === 'running');
+
+    if (sub === 'spawn') {
+      if (!rest) {
+        this.push({ kind: 'note', text: '用法：/super spawn <任务目标描述>' });
+        return;
+      }
+      this.push({ kind: 'note', text: `[Super Agent] 正在派发任务并创建后台 Worker: ${rest}` });
+      await this.runTurn(`请使用 invoke_subagent 创建后台独立工兵处理以下任务，保持主控轻量：\n${rest}`);
+      return;
+    }
+
+    if (sub === 'inspect') {
+      if (!rest) {
+        this.push({ kind: 'note', text: '用法：/super inspect <worker-id>' });
+        return;
+      }
+      const target = allAgents.find((m) => m.id === rest || m.id.startsWith(rest));
+      if (!target) {
+        this.push({ kind: 'note', text: `未找到 Worker: ${rest}` });
+        return;
+      }
+      this.browseSubagentSession(target.id);
+      return;
+    }
+
+    // 默认或 status/fleet：展示 Super Agent 大盘与 Worker Fleet
+    const lines: string[] = [
+      c.bold('★ Super Agent 全局多任务调度总控'),
+      `${c.dim('主控模式：')}常驻路由与全局编排 · 前后台解耦`,
+      `${c.dim('工作空间：')}${cwd}`,
+      '',
+      c.bold(`[ACTIVE_WORKER_FLEET] 当前活跃工兵: ${activeWorkers.length} / 总计: ${allAgents.length}`),
+    ];
+
+    if (allAgents.length === 0) {
+      lines.push(c.dim('  暂无 Worker 会话。使用 /super spawn <任务> 派发第一个后台任务。'));
+    } else {
+      const displayList = sortAgents(allAgents).slice(0, 8);
+      for (const agent of displayList) {
+        const mark = agent.status === 'running' ? c.warn('● [running]') : agent.status === 'done' ? c.ok('✓ [done]') : agent.status === 'error' ? c.error('✗ [error]') : c.dim('· [idle]');
+        const name = agent.name ?? agent.title ?? agent.id.slice(0, 8);
+        const msgs = `${agent.messageCount ?? 0} 条消息`;
+        lines.push(`  ${mark} ${c.accent(name)} (${agent.id.slice(0, 8)}) · ${msgs}`);
+      }
+      if (allAgents.length > 8) {
+        lines.push(c.dim(`  ... 另有 ${allAgents.length - 8} 个 Worker 会话（输入 /agents 查看完整列表）`));
+      }
+    }
+
+    lines.push('');
+    lines.push(c.dim('快捷操作：/super spawn <任务> 派发 · /super inspect <id> 检视 · /agents 列表 · /handoff 切换'));
+    this.push({ kind: 'note', text: lines.join('\n') });
   }
 
   /**
@@ -3844,9 +3937,45 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     }
   }
 
+  /**
+   * `/cache [global]`：按模型展示缓存存活率曲线，用来反推各厂商的缓存能活多久。
+   *
+   * 与 `/usage` 的区别：`/usage` 回答「花了多少」，这里回答「为什么某一轮全量重传了」。
+   * 后者才是钱漏掉的地方——冷启动轮只占 4.5%，却吃掉 70.7% 的总成本。
+   *
+   * 为什么只扫本目录而不像命令行那样扫全部会话桶：TUI 里读的是 store 已索引的
+   * wire，跨桶要走文件系统全扫，代价与收益不成比例。要看全量用 `step cache global`。
+   */
+  private async showCacheTtl(global: boolean): Promise<void> {
+    try {
+      const cwd = this.deps.ctx.cwd;
+      const ids = this.deps.store.listWireSessionIds(cwd);
+      const events = ids.flatMap((id) => this.deps.store.loadWire(cwd, id));
+      const models = aggregateCacheTtl(events);
+      this.push({
+        kind: 'note',
+        text: formatCacheTtlReport({
+          version: 1,
+          scope: 'cwd',
+          generatedAt: new Date().toISOString(),
+          sessions: ids.length,
+          turns: models.reduce((a, m) => a + m.turns, 0),
+          models,
+        }),
+      });
+      if (global) {
+        this.push({
+          kind: 'note',
+          text: '跨全部会话桶的统计请用命令行：step cache global',
+        });
+      }
+    } catch (e) {
+      this.push({ kind: 'error', text: `读取缓存统计失败：${(e as Error).message}` });
+    }
+  }
+
   /** `/context` 命令：显示当前上下文窗口的 token 分解。tokenizer 计数需要网络往返，故走异步。 */
-  private async showContextReport(): Promise<void> {
-    this.push({ kind: 'note', text: '正在统计上下文 token…' });
+  private async showContextReport(): Promise<void> {    this.push({ kind: 'note', text: '正在统计上下文 token…' });
     try {
       const text = await this.buildContextReport();
       this.push({ kind: 'note', text });
@@ -4641,6 +4770,32 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     }
   }
 
+  /** 手动生成 V8 堆快照供内存泄漏排查（/heapdump）。 */
+  private async runHeapdump(): Promise<void> {
+    const v8 = await import('node:v8');
+    const path = await import('node:path');
+    const life = await import('../lifecycle.js');
+    const dir = life.diagDir();
+    const filename = `heap-${Date.now()}-${process.pid}.heapsnapshot`;
+    const fullPath = path.join(dir, filename);
+    const m = process.memoryUsage();
+    this.push({
+      kind: 'note',
+      text: `正在写入堆快照（当前已用堆 heapUsed: ${Math.round(m.heapUsed / 1048576)}MB / 总堆 heapTotal: ${Math.round(m.heapTotal / 1048576)}MB）…`,
+    });
+    this.tui.requestRender();
+    try {
+      const actualPath = v8.writeHeapSnapshot(fullPath);
+      this.push({
+        kind: 'note',
+        text: `✓ 堆快照写入成功：${actualPath || fullPath}\n可在 Chrome 打开 chrome://inspect 点击 "Open dedicated DevTools for Node" -> 进入 Memory 面板加载此文件排查 Retained Size。`,
+      });
+    } catch (e) {
+      this.push({ kind: 'error', text: `生成堆快照失败：${(e as Error).message}` });
+    }
+    this.tui.requestRender();
+  }
+
   /**
    * 回合收尾的统一出口：决定下一步是发队首消息、走 goal 续接，还是就此空闲。
    *
@@ -5393,6 +5548,10 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     // system 逐轮组装（composeSystem 定段序：低频内容在前，保住 prompt 缓存前缀）。
     // memory 段仅开启时注入，每轮现扫目录——条目数小、开销可忽略，换来的是 agent 自己
     // 写完文件后下一轮即被索引到。这一段与 sessionContext 都曾整块漏掉，见 composeSystem 注释。
+    // SessionStart 仍异步执行，不挡 TUI 首帧；但首个模型请求必须等它落地，
+    // 否则慢 hook 场景下首轮 system 会缺上下文。
+    await this.sessionStartReady;
+
     const system = composeSystem({
       prefix: this.deps.systemPrefix,
       skills: skillListingForConfig(this.deps.skillsRef.current, this.deps.config, this.deps.ctx.cwd),

@@ -109,7 +109,21 @@ describe('PiChat 接线：system prompt 的各段', () => {
 
   it('SessionStart hook 有执行点，stdout 落进 sessionContext', () => {
     wired(piChat, "run('SessionStart'", 'SessionStart 执行');
-    wired(piChat, 'this.sessionContext', 'hook 输出承接字段');
+    wired(piChat, 'this.sessionContext', 'sessionContext 读取点');
+  });
+
+  it('hook 与 plugin 启动 skill 分段保存，不共享同一赋值字段', () => {
+    wired(piChat, 'private sessionStartHookContext', 'hook 独立字段');
+    wired(piChat, 'private sessionStartPluginContext', 'plugin skill 独立字段');
+    wired(piChat, 'private sessionStartReady', 'SessionStart 完成状态');
+    wired(piChat, 'await this.sessionStartReady', '首个模型请求等待 SessionStart');
+    wired(
+      piChat,
+      'composeSessionContext(this.sessionStartHookContext, this.sessionStartPluginContext)',
+      '两段按固定顺序合并',
+    );
+    expect(piChat, '不得再出现共享字段赋值，否则异步 hook 会覆盖 plugin skill').not.toContain('this.sessionContext =');
+    expect(piChat.match(/engine\.run\('SessionStart'/g), 'SessionStart 只能执行一次').toHaveLength(1);
   });
 
   it('skill 清单按配置预算裁剪（不是用内置缺省）', () => {

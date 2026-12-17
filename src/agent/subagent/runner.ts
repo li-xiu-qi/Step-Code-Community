@@ -14,6 +14,7 @@ import type { LoopHooks } from '../hooks.js';
 import { runAgent } from '../loop.js';
 import { stored, type StoredMessage } from '../message.js';
 import { filterSkillRegistry, skillListing, type SkillRegistry } from '../../skill/registry.js';
+import { skillListingForConfig } from '../../skill/routing.js';
 import type { SessionData } from '../../session/store.js';
 import { resolveModelEntry, type StepCodeConfig } from '../../config/config.js';
 import { createProvider } from '../../provider/factory.js';
@@ -493,11 +494,13 @@ export function createSubagentRunner(deps: SubagentRunnerDeps): {
     // 墙钟超时包装：创建独立 AbortController，同时监听父信号和超时定时器。
     // 超时后 abort 该 controller，runAgent 的 for-await 循环收到 abort 信号退出。
     const timeoutCtrl = new AbortController();
+    let parentAbortListener: (() => void) | undefined;
     if (req.signal !== undefined) {
       if (req.signal.aborted) {
         timeoutCtrl.abort();
       } else {
-        req.signal.addEventListener('abort', () => timeoutCtrl.abort(), { once: true });
+        parentAbortListener = () => timeoutCtrl.abort();
+        req.signal.addEventListener('abort', parentAbortListener, { once: true });
       }
     }
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
@@ -536,10 +539,23 @@ export function createSubagentRunner(deps: SubagentRunnerDeps): {
       // cwd 覆盖（team worker 落进自己工作间）：system 提示与 ctx 同步用覆盖值
       const cwd = req.cwd ?? deps.cwd;
       // 按 agent 定义的 skills / disabledSkills 过滤注册表：子 agent 只能看到允许的 skill
-      const filteredSkills = deps.skills !== undefined && (agentDef.skills !== undefined || agentDef.disabledSkills !== undefined)
-        ? filterSkillRegistry(deps.skills, agentDef.skills, agentDef.disabledSkills)
-        : deps.skills;
-      const skillPart = filteredSkills !== undefined ? skillListing(filteredSkills, deps.config?.skillListingBudget) : '';
+      const baseSkills = deps.skills;
+      const hasExplicitSkillFilter =
+        baseSkills !== undefined && (agentDef.skills !== undefined || agentDef.disabledSkills !== undefined);
+      const filteredSkills =
+        baseSkills === undefined
+          ? undefined
+          : hasExplicitSkillFilter
+            ? filterSkillRegistry(baseSkills, agentDef.skills, agentDef.disabledSkills)
+            : baseSkills;
+      // 显式点名了 skill 的子 agent 尊重角色作者的选择；未点名时跟随主会话的直接分发白名单，
+      // 避免每个子 agent 都把全量 153 条清单塞进 system prompt。
+      const skillPart =
+        filteredSkills === undefined
+          ? ''
+          : hasExplicitSkillFilter
+            ? skillListing(filteredSkills, deps.config?.skillListingBudget)
+            : skillListingForConfig(filteredSkills, deps.config, cwd);
       // 记忆索引对子 agent 只读注入（开启时）：它做调研需要偏好上下文，但无写入权
       const memoryPart =
         deps.config?.memory?.enabled === true ? `\n\n${memorySection(scanMemory(cwd), 'readonly')}` : '';
@@ -570,6 +586,8 @@ export function createSubagentRunner(deps: SubagentRunnerDeps): {
         runSubagent: selfRunner,
         // 子 agent 使用过滤后的 skill 注册表
         skills: filteredSkills,
+        // 路由清单随父配置继承：激活路由 skill 时能注入子技能块
+        skillRoutingMap: deps.config?.skillRoutingMap,
         // resume 回灌的历史里图片是 stepref 指针：toWire 发 provider 前需要 attachments 做 rehydrate
         attachments: deps.subagentStore.attachments,
         // 能力标记随解析后的别名走（跨渠道时父模型的能力表不适用于子模型）
@@ -744,6 +762,9 @@ export function createSubagentRunner(deps: SubagentRunnerDeps): {
       });
       throw e;
     } finally {
+      if (parentAbortListener !== undefined && req.signal !== undefined) {
+        req.signal.removeEventListener('abort', parentAbortListener);
+      }
       if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
       deps.subagentStore.releaseLock(deps.cwd, sessionId, lockToken);
     }

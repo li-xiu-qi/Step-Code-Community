@@ -74,15 +74,13 @@ export class Transcript implements Component {
    */
   private runningSubagents = 0;
   /**
-   * 结构版本号：块数组发生结构性变化（push/reset/折叠/裁剪）时自增；尾块的内容变更不递增。
-   * 与 prefixCache 配套——render 时据此判断「非尾块的冻结前缀是否仍有效」。尾块是流式追加与
-   * 工具状态回填的唯一热变更目标，它的变化不该让前缀缓存每帧失效，否则冻结形同虚设。
+   * 渲染版本：块结构或非尾块内容变化时递增，用来判定整份输出是否仍有效。
    */
   private structVer = 0;
   /** 自动递增的 turn 编号：push 时给无 turnNum 的 user 消息补齐（实时对话 / bash 输入）。 */
   private nextTurnNum = 0;
-  /** 冻结前缀缓存：head 提示行 + 除尾块外全部块的渲染结果。尾块每帧重渲，前缀仅结构变化时重算。 */
-  private prefixCache: { width: number; ver: number; lines: string[]; regions: TranscriptImageRegion[] } | null = null;
+  /** 已冻结的历史块。追加时只把原尾块及其后续块补进前缀。 */
+  private prefixCache: { width: number; lineEnds: number[]; lines: string[]; regions: TranscriptImageRegion[] } | null = null;
   /**
    * 整体结果缓存：render() 的输出数组本身。判据为 width、structVer、尾块引用、head 四项。
    * 目的是在「什么都没变」的帧把同一个数组引用交回父容器，让 pi-tui Container 的增量渲染
@@ -100,6 +98,19 @@ export class Transcript implements Component {
 
   invalidate(): void {
     for (const b of this.blocks) b.invalidate();
+    this.invalidatePrefix();
+  }
+
+  private invalidatePrefix(fromBlock = 0): void {
+    const prefix = this.prefixCache;
+    if (fromBlock === 0) {
+      this.prefixCache = null;
+    } else if (prefix !== null && fromBlock < prefix.lineEnds.length) {
+      prefix.lines.length = prefix.lineEnds[fromBlock - 1]!;
+      prefix.lineEnds.length = fromBlock;
+      while ((prefix.regions.at(-1)?.blockIdx ?? -1) >= fromBlock) prefix.regions.pop();
+    }
+    this.structVer++;
   }
 
   /** 当前块数（测试与调试用）。 */
@@ -133,7 +144,7 @@ export class Transcript implements Component {
       if (it.kind === 'monitor' && it.taskId === taskId) {
         const next = { ...it };
         updater(next);
-        this.blocks[i]!.setItem(next);
+        this.update(i, next);
         return true;
       }
     }
@@ -145,7 +156,7 @@ export class Transcript implements Component {
     this.blocks = items.map((it) => new ItemBlock(it));
     this.foldedTurns = foldedTurns;
     this.foldedBlocks = 0;
-    this.structVer++;
+    this.invalidatePrefix();
   }
 
   /**
@@ -160,7 +171,8 @@ export class Transcript implements Component {
     if (index >= this.blocks.length) return; // 越界：空操作
     const removed = this.blocks.splice(index);
     for (const b of removed) b.dispose();
-    this.structVer++;
+    // 截断后，原先冻结的最后一个保留块会成为可更新的尾块。
+    this.invalidatePrefix(Math.max(0, this.blocks.length - 1));
   }
 
   /** 原地更新第 index 块（负数从尾部数）。越界为空操作。 */
@@ -170,7 +182,7 @@ export class Transcript implements Component {
       this.blocks[i]!.setItem(item);
       // 非尾块的内容变更才让冻结前缀失效；尾块是流式热变更目标，它的变化由每帧重渲尾块覆盖，
       // 若也递增版本号，前缀缓存会在每个 token 失效，冻结即失效。
-      if (i !== this.blocks.length - 1) this.structVer++;
+      if (i !== this.blocks.length - 1) this.invalidatePrefix(i);
     }
   }
 
@@ -186,8 +198,7 @@ export class Transcript implements Component {
       const b = this.blocks[i]!;
       const it = b.getItem();
       if (it.kind === 'tool' && it.id === id) {
-        b.setItem(next(it));
-        if (i !== this.blocks.length - 1) this.structVer++;
+        this.update(i, next(it));
         return true;
       }
     }
@@ -199,8 +210,7 @@ export class Transcript implements Component {
     for (let i = this.blocks.length - 1; i >= 0; i--) {
       const b = this.blocks[i]!;
       if (pred(b.getItem())) {
-        b.setItem(next(b.getItem()));
-        if (i !== this.blocks.length - 1) this.structVer++;
+        this.update(i, next(b.getItem()));
         return true;
       }
     }
@@ -248,7 +258,7 @@ export class Transcript implements Component {
         this.blocks[i]!.setItem({ ...it, subagentParallel: next } as DisplayItem);
       }
     }
-    this.structVer++;
+    this.invalidatePrefix();
   }
 
   /**
@@ -280,16 +290,17 @@ export class Transcript implements Component {
     const cutAt = starts[starts.length - keepRecentTurns]!;
     if (cutAt <= 0) return { folded: false, count: 0 };
 
-    const kept: ItemBlock[] = [];
+    let kept: ItemBlock[] | undefined;
     let pending = 0;
     let totalFolded = 0;
     for (let i = 0; i < cutAt; i++) {
       const it = this.blocks[i]!.getItem();
       if (it.kind === 'tool' || it.kind === 'thinking') {
+        kept ??= this.blocks.slice(0, i);
         pending++;
         totalFolded++;
         this.blocks[i]!.dispose(); // 释放 markdown 解析缓存，旧块失引用即 GC
-      } else {
+      } else if (kept !== undefined) {
         // user/assistant/note 等非可折块：先落地待折摘要，再保留本块
         if (pending > 0) {
           kept.push(new ItemBlock({ kind: 'foldSummary', count: pending }));
@@ -298,10 +309,11 @@ export class Transcript implements Component {
         kept.push(this.blocks[i]!);
       }
     }
+    if (kept === undefined) return { folded: false, count: 0 };
     if (pending > 0) kept.push(new ItemBlock({ kind: 'foldSummary', count: pending }));
     this.blocks = [...kept, ...this.blocks.slice(cutAt)];
-    this.structVer++;
-    return { folded: totalFolded > 0, count: totalFolded };
+    this.invalidatePrefix();
+    return { folded: true, count: totalFolded };
   }
 
   /**
@@ -336,7 +348,7 @@ export class Transcript implements Component {
       const cutAt = starts[dropTurns]!;
       this.blocks = this.blocks.slice(cutAt);
       this.foldedTurns += dropTurns;
-      this.structVer++;
+      this.invalidatePrefix();
       return;
     }
 
@@ -347,7 +359,7 @@ export class Transcript implements Component {
       const drop = inTurn - this.maxBlocksPerTurn;
       this.blocks = [...this.blocks.slice(0, lastStart + 1), ...this.blocks.slice(lastStart + 1 + drop)];
       this.foldedBlocks += drop;
-      this.structVer++;
+      this.invalidatePrefix();
     }
   }
 
@@ -374,40 +386,21 @@ export class Transcript implements Component {
     }
 
     const lastIdx = this.blocks.length - 1;
-    // 冻结前缀 = 除尾块外全部块的渲染结果。判定条件 (width, structVer) 任一变化即重算：
-    // width 变是终端缩放；structVer 变是非尾块/结构性变化（push/reset/折叠/裁剪/非尾块回填）。
-    // 尾块的内容变更（流式正文追加、运行中工具 spinner+计时）不递增 structVer，故前缀在
-    // 整个流式过程中命中缓存——这是把每帧成本从 O(全转录行数) 降到 O(尾块行数) 的关键。
-    let prefix: string[];
-    let prefixRegions: TranscriptImageRegion[];
-    if (this.prefixCache !== null && this.prefixCache.width === width && this.prefixCache.ver === this.structVer) {
-      prefix = this.prefixCache.lines;
-      prefixRegions = this.prefixCache.regions;
-    } else {
-      prefix = [];
-      prefixRegions = [];
-      for (let i = 0; i < lastIdx; i++) {
-        const blockStart = prefix.length;
-        prefix.push(...this.blocks[i]!.render(width));
-        // 图片区域登记：块内 sixel 序列行换算成文档行（块起始行 + 本地行号）。
-        // 只在块重渲时做（前缀缓存命中走上面的 regions 复用），成本 O(块数)。
-        for (const seq of this.blocks[i]!.imageRows()) {
-          prefixRegions.push({ startRow: blockStart + seq.row, spanRows: seq.rows, blockIdx: i, imgIdx: seq.imgIdx, ...(seq.colStart !== undefined ? { colStart: seq.colStart, colEnd: seq.colEnd! } : {}) });
-        }
+    if (this.prefixCache?.width !== width) {
+      this.prefixCache = { width, lineEnds: [], lines: [], regions: [] };
+    }
+    const prefix = this.prefixCache;
+    for (let i = prefix.lineEnds.length; i < lastIdx; i++) {
+      const block = this.blocks[i]!;
+      const blockStart = prefix.lines.length;
+      for (const line of block.render(width)) prefix.lines.push(line);
+      for (const seq of block.imageRows()) {
+        prefix.regions.push({ startRow: blockStart + seq.row, spanRows: seq.rows, blockIdx: i, imgIdx: seq.imgIdx, ...(seq.colStart !== undefined ? { colStart: seq.colStart, colEnd: seq.colEnd! } : {}) });
       }
-      this.prefixCache = { width, ver: this.structVer, lines: prefix, regions: prefixRegions };
+      prefix.lineEnds.push(prefix.lines.length);
     }
     // 尾块每帧重渲：assistant 正文流式追加 / 运行中工具的 spinner 帧与计时都随时间变化。
     const tail = lastIdx >= 0 ? this.blocks[lastIdx]!.render(width) : [];
-    // 尾块的图片区域：块起始行 = head + prefix 的行数（head 是每帧热变更，必须现算）。
-    const tailRegions: TranscriptImageRegion[] = [];
-    if (lastIdx >= 0) {
-      const tailStart = head.length + prefix.length;
-      for (const seq of this.blocks[lastIdx]!.imageRows()) {
-        tailRegions.push({ startRow: tailStart + seq.row, spanRows: seq.rows, blockIdx: lastIdx, imgIdx: seq.imgIdx, ...(seq.colStart !== undefined ? { colStart: seq.colStart, colEnd: seq.colEnd! } : {}) });
-      }
-    }
-    const regions = [...prefixRegions, ...tailRegions];
     // 四项判据全同则复用上次的输出数组本身（不只是行内容相同，是同一个数组对象）。
     // head 通常 0 到 3 行，逐行引用比较的成本可忽略。
     const cached = this.renderCache;
@@ -421,6 +414,13 @@ export class Transcript implements Component {
     ) {
       return cached.lines;
     }
+    const regions = prefix.regions.map((region) => ({ ...region, startRow: region.startRow + head.length }));
+    if (lastIdx >= 0) {
+      const tailStart = head.length + prefix.lines.length;
+      for (const seq of this.blocks[lastIdx]!.imageRows()) {
+        regions.push({ startRow: tailStart + seq.row, spanRows: seq.rows, blockIdx: lastIdx, imgIdx: seq.imgIdx, ...(seq.colStart !== undefined ? { colStart: seq.colStart, colEnd: seq.colEnd! } : {}) });
+      }
+    }
     // 前缀各行由各块渲染器在冻结时已钳到 width（各 renderItem 分支逐行 truncateToWidth），
     // 同 width 下必然安全，故前缀不重复截断；尾块是热变更内容，保留一次截断作防回归安全网。
     // 图片序列行不能按宽度截断：库层 extractAnsiCode 不认 DCS 转义，visibleWidth
@@ -428,7 +428,7 @@ export class Transcript implements Component {
     // （工具结果图刚落盘时图片块就是尾块）。normalizeTerminalOutput/可见宽度都只管
     // 文本行，图片行走协议自己的路径，原样放行。
     const safeTail = tail.map((l) => (isImageSequenceLine(l) ? l : truncateToWidth(l, width)));
-    const lines = [...head, ...prefix, ...safeTail];
+    const lines = head.concat(prefix.lines, safeTail);
     this.renderCache = { width, ver: this.structVer, head, tailRef: tail, lines, regions };
     return lines;
   }

@@ -1,20 +1,73 @@
 import { z } from 'zod';
 import { fail, ok, type ToolDef } from './types.js';
 
-const listSchema = z.object({});
+const listSchema = z.object({
+  status: z
+    .enum(['all', 'active', 'done'])
+    .optional()
+    .describe('筛选：all=全部（缺省）、active=仅运行中、done=仅已结束'),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe('最多返回条数，缺省 40，按开始时间取最近的'),
+});
+
+/** 单条命令的展示上限。 */
+const LIST_COMMAND_MAX = 120;
+/** 缺省返回条数。 */
+const LIST_DEFAULT_LIMIT = 40;
+
+/**
+ * 命令压成一行并截断。
+ *
+ * 为什么必须截：任务条目在完成时不从 manager 里删除（终态任务仍要供 `task_output` 读取），
+ * 一个长会话能攒到几百条，而 `command` 是完整命令行、可能带整段 heredoc 或大段参数。
+ * 实测最坏一次 `task_list` 返回 400 KB，仅这一项就吃掉一个压缩周期的量。
+ * 列表的用途是「有哪些任务、什么状态」，不是复现命令原文，所以截断不损信息。
+ */
+function shortenCommand(command: string): string {
+  const flat = command.replace(/\s+/g, ' ').trim();
+  return flat.length <= LIST_COMMAND_MAX ? flat : `${flat.slice(0, LIST_COMMAND_MAX - 1)}…`;
+}
 
 export const taskListTool: ToolDef<z.infer<typeof listSchema>> = {
   name: 'task_list',
-  description: '列出后台任务及其状态（id / 状态 / 命令 / 起止时间）。',
+  description:
+    '列出后台任务（id / 状态 / 命令 / 退出码）。默认按开始时间倒序返回最近 40 条，命令超长会截断；用 status 只看运行中或已结束的，limit 最多 200。',
   schema: listSchema,
-  async execute(_input, ctx) {
+  async execute(input, ctx) {
     if (ctx.background === undefined) return fail('当前上下文不支持后台任务。');
-    const tasks = ctx.background.list();
-    if (tasks.length === 0) return ok('暂无后台任务。');
-    const lines = tasks.map(
-      (t) => `${t.id}  [${t.status}]  ${t.command}${t.exitCode !== undefined ? `  (exit ${t.exitCode})` : ''}`,
-    );
-    return ok(lines.join('\n'));
+    const all = ctx.background.list();
+    if (all.length === 0) return ok('暂无后台任务。');
+
+    const filter = input.status ?? 'all';
+    const limit = input.limit ?? LIST_DEFAULT_LIMIT;
+    const running = all.filter((t) => t.status === 'running').length;
+    const picked = all.filter((t) => {
+      if (filter === 'active') return t.status === 'running';
+      if (filter === 'done') return t.status !== 'running';
+      return true;
+    });
+    if (picked.length === 0) {
+      return ok(`共 ${all.length} 个任务（运行中 ${running}），没有符合 status=${filter} 的条目。`);
+    }
+
+    // 最近的在前：早期任务对当前决策基本没有价值，先给模型看它刚起的那批。
+    const sorted = [...picked].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    const shown = sorted.slice(0, limit);
+    const lines = shown.map((t) => {
+      const exit = t.exitCode !== undefined ? `  (exit ${t.exitCode})` : '';
+      return `${t.id}  [${t.status}]  ${shortenCommand(t.command)}${exit}`;
+    });
+
+    const summary =
+      shown.length < sorted.length
+        ? `共 ${all.length} 个任务（运行中 ${running}），显示最近 ${shown.length} 个；用 status=active 只看运行中的，limit 最多 200。`
+        : `共 ${all.length} 个任务（运行中 ${running}）。`;
+    return ok([summary, ...lines].join('\n'));
   },
 };
 

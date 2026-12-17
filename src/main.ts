@@ -38,6 +38,13 @@ process.env.NODE_ENV ??= 'production';
 // 进程并附加 --max-old-space-size。无静态 import，走动态 import node:v8 和
 // node:child_process。
 //
+// **SEA 只认 NODE_OPTIONS（2026-10-28 实测，血泪教训）**：分发形态是 SEA 单文件 exe，
+// 它把 exe 之后的所有标志当应用参数，Node 启动期参数一个都不认。实测
+// `step.exe --max-old-space-size=64 --version` 的堆上限纹丝不动（仍 4192MB）、
+// 退出码 0、无任何报错——**完全静默失效**。而同一参数放进 NODE_OPTIONS 立刻生效
+// （8192 → 8240MB）。所以 re-exec 时堆参数与取证 flag 必须走 env，argv 里放一份
+// 不只是冗余，是「看着有、实际没有」，还会让 SEA 把后续 flag 一并当应用参数吞掉。
+//
 // 归因勘误（2026-10-12 实测）：本注释此前把 0xC0000409 fail-fast 归到堆 OOM 头上，
 // 是错的——堆 OOM 在这台机器实测退出码 134、有 FATAL ERROR 文本、有 report 文件；
 // 0xC0000409 是更低层的 __fastfail（V8 CHECK / libuv 断言 / /GS 栈金丝雀），零输出。
@@ -103,17 +110,38 @@ Promise.all([
     return;
   }
   if (isReexecChild) {
-    // 已是 re-exec 进程但仍不够（系统/容器内存限制压低了 --max-old-space-size）：告警一次，
-    // 不静默裸跑、不无限重试。带着现有堆上限继续，让用户在 FATAL ERROR 前有线索。
+    // 已是 re-exec 进程但仍不够：告警一次，不静默裸跑、不无限重试。
+    // 带着现有堆上限继续，让用户在 FATAL ERROR 前有线索。
+    //
+    // 文案要给出「下一步能做什么」。旧文案只说「可能受系统或容器内存限制」，
+    // 把用户引向查系统设置——但实测最常见的原因是 NODE_OPTIONS 被上游覆盖或
+    // 进程被容器 cgroup 限死，两者对策完全不同，所以这里同时给出排查方向与
+    // 立即可用的兜底（调低目标值让警告消失，代价是放弃长会话余量）。
+    const overridden =
+      process.env.NODE_OPTIONS !== undefined && !process.env.NODE_OPTIONS.includes('--max-old-space-size');
     console.error(
-      `[step] 警告：请求堆上限 ${TARGET_HEAP_MB}MB 未生效（实际约 ${Math.round(currentHeapMB)}MB），` +
-        '可能受系统或容器内存限制，长会话存在 OOM 风险。可设 STEP_CODE_MAX_HEAP_MB 调低目标值。',
+      `[step] 警告：请求堆上限 ${TARGET_HEAP_MB}MB 未生效（实际约 ${Math.round(currentHeapMB)}MB）。\n` +
+        `  长会话在撞到这个上限时会以 FATAL ERROR 退出。\n` +
+        (overridden
+          ? '  原因：NODE_OPTIONS 已被外部设置且不含 --max-old-space-size，re-exec 的追加被忽略。\n'
+          : '  原因：进程可能受容器 cgroup 或系统提交限制约束，V8 无法申请到目标堆。\n') +
+        `  处理：设 STEP_CODE_MAX_HEAP_MB=${Math.max(2048, Math.floor(currentHeapMB))} 让目标值与实际一致（消除警告）；\n` +
+        '        或解除上述限制后重启，保留更大的堆余量。',
     );
     loadCli();
     return;
   }
-  // 堆不够：re-exec 加 --max-old-space-size。普通 Node 继续经 argv 接收；SEA 的
-  // 默认 env 扩展只认 NODE_OPTIONS，直接附在 exe 后的标志不会进入 execArgv。
+  // 堆不够：re-exec 拉起一个带更大堆的子进程。
+  //
+  // **堆参数只能走 NODE_OPTIONS，不能放 argv。** 实测（2026-10-28）：
+  // SEA 二进制把 exe 后的所有标志当应用参数，`--max-old-space-size=64` 传进去
+  // 堆上限纹丝不动（仍 4192MB），退出码还是 0——完全静默失效。而同一参数放进
+  // NODE_OPTIONS 立刻生效（8240MB）。所以 argv 里那份不是「多一层保险」，是
+  // 「看着有、实际没有」，还会让 SEA 把它当应用参数吞掉后续 flag。
+  //
+  // 历史：这段曾只传 argv（10-12 版），导致 SEA 下每次启动都走完 re-exec 仍不达标，
+  // 于是每次打印「堆上限未生效」警告。修法是补齐 NODE_OPTIONS 通道。
+  //
   // 转发原有 node 标志（--inspect / --enable-source-maps / --import 等），剔除已存在的
   // --max-old-space-size 避免重复冲突——调试与 source-map 不因 re-exec 静默失效。
   const forwarded = process.execArgv.filter((a) => !a.startsWith('--max-old-space-size'));
@@ -126,6 +154,9 @@ Promise.all([
   const reexecArgs = JSON.stringify(process.argv);
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
+    // 四个启动期 flag 全部实测在 NODE_OPTIONS 白名单内（--max-old-space-size、
+    // --report-on-fatalerror、--heapsnapshot-near-heap-limit、--diagnostic-dir），
+    // 走 env 不会触发「not allowed in NODE_OPTIONS」而拒绝启动。
     NODE_OPTIONS: heap.withHeapTarget(process.env.NODE_OPTIONS, TARGET_HEAP_MB, [
       '--report-on-fatalerror',
       '--heapsnapshot-near-heap-limit=1',
@@ -140,12 +171,7 @@ Promise.all([
   const child = cp.spawn(
     process.execPath,
     [
-      `--max-old-space-size=${TARGET_HEAP_MB}`,
-      // 致命错误取证：report 是 compact 现场（JS/native 栈、堆统计），快照是完整证据。
-      // 1 份就够——4GB 堆的快照近 1GB，多份只会把磁盘写穿。
-      '--report-on-fatalerror',
-      '--heapsnapshot-near-heap-limit=1',
-      `--diagnostic-dir=${diagDir}`,
+      // 这里不放任何 Node 启动期 flag：见上方注释，SEA 会当应用参数吞掉。
       ...forwarded,
       ...process.argv.slice(1),
     ],

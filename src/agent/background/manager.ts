@@ -1012,7 +1012,7 @@ export class BackgroundManager {
    * 内存列表（task_list/task_output 可见）。通知装配与投递由调用方负责
    * （buildSettleMessage + 事件日志写 background.notify_delivered）。
    */
-  reconcile(delivered: ReadonlySet<string>): { lost: LostTask[]; redeliver: (BackgroundTask | LostTask)[] } {
+  reconcile(delivered: ReadonlySet<string>, onUnattachedProcess?: () => void): { lost: LostTask[]; redeliver: (BackgroundTask | LostTask)[] } {
     const result: { lost: LostTask[]; redeliver: (BackgroundTask | LostTask)[] } = { lost: [], redeliver: [] };
     const base = this.options.tasksDir;
     if (base === undefined || !existsSync(base)) return result;
@@ -1032,7 +1032,10 @@ export class BackgroundManager {
       }
       if (meta === undefined || typeof meta.status !== 'string') continue;
       // 存活进程无需读取日志：恢复先做便宜的存活判定，后续接管/终态路径再更新输出。
-      if (meta.status === 'running' && this.isAlive({ ...meta, id, status: 'running' } as Internal)) continue;
+      if (meta.status === 'running' && this.isAlive({ ...meta, id, status: 'running' } as Internal)) {
+        onUnattachedProcess?.();
+        continue;
+      }
       const outputPath = meta.outputPath ?? join(base, id, 'output.log');
       const tail = existsSync(outputPath)
         ? this.readOutputTail(outputPath)
@@ -1045,7 +1048,10 @@ export class BackgroundManager {
         outputBytes: tail.outputBytes,
       };
       if (meta.status === 'running') {
-        if (this.isAlive({ ...base_fields, status: 'running' })) continue;
+        if (this.isAlive({ ...base_fields, status: 'running' })) {
+          onUnattachedProcess?.();
+          continue;
+        }
         // 标记 lost：只写 meta.json 与返回值，不进内存任务列表
         const lost: LostTask = { ...base_fields, status: 'lost', endedAt: new Date().toISOString() };
         try {
