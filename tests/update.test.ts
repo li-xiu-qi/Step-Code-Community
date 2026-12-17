@@ -1,6 +1,6 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   checkForUpdate,
@@ -76,7 +76,7 @@ describe('isSeaInstallation / resolveStepExecutablePath', () => {
     expect(resolveStepExecutablePath({})).toBeUndefined();
   });
   it('STEPCODE_BINARY_PATH 覆盖生效', () => {
-    expect(resolveStepExecutablePath({ STEPCODE_BINARY_PATH: 'C:/tools/step.exe' })).toBe('C:\\tools\\step.exe');
+    expect(resolveStepExecutablePath({ STEPCODE_BINARY_PATH: 'C:/tools/step.exe' })).toBe(resolve('C:/tools/step.exe'));
   });
 });
 

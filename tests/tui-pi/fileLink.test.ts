@@ -15,6 +15,9 @@ import {
   linkPath,
 } from '../../src/tui-pi/fileLink.js';
 
+// 盘符路径的结果依赖 win32 的 path.resolve 语义；在 POSIX 上会被拼上 cwd，断言无意义。
+const win32 = process.platform === 'win32';
+
 describe('isSafeLinkPath', () => {
   it('普通路径安全', () => {
     expect(isSafeLinkPath('src/main.ts')).toBe(true);
@@ -37,7 +40,7 @@ describe('buildFileUrl / fileUrlToPath round-trip', () => {
     expect(fileUrlToPath(url!, '/base')).toBe(resolve('/base', '/home/ke/proj/a.ts'));
   });
 
-  it('Windows 绝对路径（反斜杠原样保留在载荷里）', () => {
+  it.skipIf(!win32)('Windows 绝对路径（反斜杠原样保留在载荷里）', () => {
     const url = buildFileUrl('C:\\Users\\ke\\a.ts');
     expect(url).toBe(`${FILE_LINK_SCHEME}C%3A%5CUsers%5Cke%5Ca.ts`);
     // 盘符路径是绝对的，resolve 直通不拼 cwd
@@ -54,14 +57,14 @@ describe('buildFileUrl / fileUrlToPath round-trip', () => {
     }
   });
 
-  it('含空格与特殊字符的绝对路径编码后可还原', () => {
+  it.skipIf(!win32)('含空格与特殊字符的绝对路径编码后可还原', () => {
     const p = 'C:\\Program Files\\a&b (1)\\c#d?.ts';
     const url = buildFileUrl(p)!;
     expect(url).not.toBe(p);
     expect(fileUrlToPath(url, 'C:\\x')).toBe('C:\\Program Files\\a&b (1)\\c#d?.ts');
   });
 
-  it('含中文的路径', () => {
+  it.skipIf(!win32)('含中文的路径', () => {
     const url = buildFileUrl('C:\\项目\\文件.ts');
     expect(fileUrlToPath(url!, 'C:\\x')).toBe('C:\\项目\\文件.ts');
     expect(fileUrlToPath(buildFileUrl('项目/文件.ts')!, 'C:\\x')).toBe('C:\\x\\项目\\文件.ts');

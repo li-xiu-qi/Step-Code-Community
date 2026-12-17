@@ -174,10 +174,13 @@ describe('ACP agent 循环（skill + MCP + 白名单）', () => {
     // 等 stdio 关闭与 MCP 孙进程退出，再杀进程树（Windows 上句柄不释放会 EPERM）。
     await new Promise<void>((r) => setTimeout(r, 500));
     if (agent?.pid !== undefined && !agent.killed) {
-      try {
-        spawn('taskkill', ['/pid', String(agent.pid), '/T', '/F']);
-      } catch {
-        agent.kill();
+      // taskkill 只在 Windows 存在；POSIX 上直接 kill。spawn 的失败是异步 'error' 事件
+      //（ENOENT），try/catch 兜不住，会变成 vitest 的 uncaught exception。
+      if (process.platform === 'win32') {
+        spawn('taskkill', ['/pid', String(agent.pid), '/T', '/F'], { stdio: 'ignore' })
+          .on('error', () => { agent.kill(); });
+      } else {
+        agent.kill('SIGKILL');
       }
     }
     llm?.close();

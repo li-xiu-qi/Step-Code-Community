@@ -141,10 +141,18 @@ describe.skipIf(!hasDist)('stdin 驱动 TUI（输入链在线）', () => {
 
 /** 注入 slash 命令并回收 stdout 全文（断言 hint 文案是否真的画出来）。 */
 async function driveAppCapture(inject: string, expected: string): Promise<{ out: string; alive: boolean }> {
+  // 隔离 HOME + 伪 key：干净的 CI runner 上没有真实配置，不隔离就会停在首次配置向导，
+  // 断言要的提示行（如 /rename 的「重命名会话」）永远画不出来。本用例不发模型请求。
+  const home = mkdtempSync(join(tmpdir(), 'step-capture-home-'));
+  mkdirSync(join(home, '.step-code'), { recursive: true });
   const env = { ...process.env };
   delete env['NODE_ENV'];
   delete env['VITEST'];
   delete env['VITEST_WORKER_ID'];
+  env['HOME'] = home;
+  env['USERPROFILE'] = home;
+  env['STEP_CODE_API_KEY'] = 'stdin-drive-test-key';
+  env['STEP_CODE_MAX_HEAP_MB'] = '512';
   const child = spawn(process.execPath, [entry], { cwd: repoRoot, env, stdio: ['pipe', 'pipe', 'pipe'] });
   let out = '';
   let exited = false;
