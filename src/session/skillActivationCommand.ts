@@ -1,5 +1,6 @@
 import { loadConfig } from '../config/config.js';
 import { buildSkillRegistry, SKILL_LISTING_BUDGET, type SkillRegistry } from '../skill/registry.js';
+import { resolveSkillDirectPolicy } from '../skill/routing.js';
 import { discoverPlugins, defaultPluginsDir } from '../plugin/manager.js';
 import { pluginsStatePath, readPluginsState } from '../plugin/manage.js';
 import { refreshGlobalSkillActivationCaches, refreshSkillActivationCache } from './skillActivationCache.js';
@@ -11,6 +12,7 @@ export async function buildSkillUsageReport(input: {
   scope: 'cwd' | 'global';
   registry: SkillRegistry;
   listingBudget: number;
+  listingNames?: readonly string[];
   sessionsRoot?: string;
   now?: Date;
 }): Promise<SkillActivationReport> {
@@ -21,6 +23,7 @@ export async function buildSkillUsageReport(input: {
     caches,
     registry: input.registry,
     listingBudget: input.listingBudget,
+    listingNames: input.listingNames,
     scope: input.scope,
     now: input.now,
   });
@@ -48,6 +51,7 @@ export async function runSkillUsageCommand(input: {
     scope: input.scope,
     registry,
     listingBudget: config.skillListingBudget ?? SKILL_LISTING_BUDGET,
+    listingNames: resolveSkillDirectPolicy(config, input.cwd).names,
     sessionsRoot: input.sessionsRoot,
     now: input.now,
   });

@@ -156,15 +156,19 @@ describe('skill 工具', () => {
     expect(r.content).toContain('step-skill-loaded');
   });
 
-  it('激活未知技能报错并列出可用', async () => {
+  it('激活未知技能给出可操作指引且不倾倒注册表', async () => {
     const reg = buildSkillRegistry(dir);
-    reg.skills.set('a', parseSkillMd(SKILL_MD, '/x', 'user')!);
+    reg.skills.set('available-skill-alpha', parseSkillMd(SKILL_MD, '/x', 'user')!);
+    reg.skills.set('available-skill-beta', parseSkillMd(SKILL_MD, '/x', 'user')!);
     const r = await skillTool.execute({ skill: 'nope' }, { cwd: process.cwd(), skills: reg });
     expect(r.isError).toBe(true);
     expect(r.content).toContain('未知技能');
-    // 报错须给出路：指引用 read_file 读跨仓 SKILL.md（注册表只认 cwd）
+    // 报错须给出路：先搜索，再按路径直读；不能把整份注册表倒给模型
+    expect(r.content).toContain('skill_search');
     expect(r.content).toContain('read_file');
     expect(r.content).toContain('.step-code/skills/');
+    expect(r.content).not.toContain('available-skill-alpha');
+    expect(r.content).not.toContain('available-skill-beta');
   });
 
   it('ctx 无 skills 报不支持', async () => {

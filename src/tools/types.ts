@@ -25,6 +25,10 @@ export interface ToolContext {
   cwd: string;
   /** 中断信号。长时间运行的工具应尽力监听它以支持用户取消。 */
   signal?: AbortSignal;
+  /** Optional client notification for a foreground tool still executing. */
+  onToolActivity?: (toolCallId: string) => void;
+  /** Identifies the current tool invocation in client notifications. */
+  toolCallId?: string;
   /** StepFun API key，供联网搜索等需要调用平台接口的工具使用。 */
   apiKey?: string;
   /** StepFun API base_url（不带 /v1），供联网搜索拼接端点。 */
@@ -38,6 +42,8 @@ export interface ToolContext {
   depth?: number;
   /** 子 agent 运行器（由组合根注入）。缺失表示当前上下文不支持派生子 agent。 */
   runSubagent?: RunSubagentFn;
+  /** The host handles independently completed subagents and can wake this session. */
+  preferBackgroundSubagents?: boolean;
   /** TODO store（共享引用，工具直接改、组合根持久化）。缺失表示当前上下文不支持任务清单。 */
   todos?: TodoStore;
   /** 后台任务管理器（组合根注入）。缺失表示当前上下文不支持后台任务。 */
@@ -46,6 +52,8 @@ export interface ToolContext {
   bashAutoBackgroundOnTimeout?: boolean;
   /** skill 注册表（组合根注入，供 skill 激活工具查询）。缺失表示当前上下文不支持技能。 */
   skills?: import('../skill/registry.js').SkillRegistry;
+  /** skill 路由清单路径（config.skill_routing_map，可为相对 cwd 的路径）。激活路由 skill 时据此注入子技能块。 */
+  skillRoutingMap?: string;
   /** goal 管理器（组合根注入，主 agent 自主目标）。缺失表示当前上下文不支持 goal。 */
   goal?: import('../agent/goal/mode.js').GoalMode;
   /** team 团队模式状态（组合根注入）。缺失表示当前上下文不支持 team。 */

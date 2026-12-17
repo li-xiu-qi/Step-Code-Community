@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { renderSkillActivation } from '../skill/registry.js';
+import {
+  renderSkillActivation,
+  skillRouteChildrenForConfig,
+  type SkillDefinition,
+} from '../skill/registry.js';
 import { fail, ok, type ToolDef } from './types.js';
 
 const schema = z.object({
@@ -28,14 +32,16 @@ export const skillTool: ToolDef<z.infer<typeof schema>> = {
     }
     const def = ctx.skills.skills.get(input.skill);
     if (def === undefined) {
-      const available = [...ctx.skills.skills.keys()].join(', ') || '（无）';
       return fail(
-        `未知技能「${input.skill}」。注册表只含当前工作目录（cwd）的 skill。\n` +
-          `若该 skill 属于其他仓库（如某 AGENTS.md 引用的项目 skill），skill 工具跨仓激活不到，` +
-          `改用 read_file 读其 SKILL.md 绝对路径（通常在该仓库的 .step-code/skills/${input.skill}/SKILL.md），内容与激活等价。\n` +
-          `可用：${available}`,
+        `未知技能「${input.skill}」。注册表只含当前工作目录（cwd）已分发的 skill；名称可能未分发，也可能属于其他仓库。\n` +
+          `下一步：先用 skill_search 按任务关键词确认是否存在；若命中未分发 Skill，用 read_file 读其 SKILL.md 绝对路径；` +
+          `若确认属于其他仓库，读该仓 .step-code/skills/${input.skill}/SKILL.md。不要在未确认前反复重试本工具。`,
       );
     }
-    return ok(renderSkillActivation(def, input.args ?? ''));
+    const childNames = skillRouteChildrenForConfig({ skillRoutingMap: ctx.skillRoutingMap }, ctx.cwd, input.skill);
+    const childDefs: SkillDefinition[] = childNames
+      .map((name) => ctx.skills?.skills.get(name))
+      .filter((s): s is SkillDefinition => s !== undefined);
+    return ok(renderSkillActivation(def, input.args ?? '', childDefs));
   },
 };

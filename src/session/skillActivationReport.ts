@@ -68,6 +68,8 @@ export function buildSkillActivationReport(input: {
   caches: readonly SkillActivationCache[];
   registry: SkillRegistry;
   listingBudget: number;
+  /** 直接分发的 skill 名单；缺省 = 全部参与可见性判定。 */
+  listingNames?: readonly string[];
   scope: 'cwd' | 'global';
   now?: Date;
 }): SkillActivationReport {
@@ -108,7 +110,7 @@ export function buildSkillActivationReport(input: {
     if (dataThrough === null || event.ts > dataThrough) dataThrough = event.ts;
   }
 
-  const listingText = skillListing(input.registry, input.listingBudget);
+  const listingText = skillListing(input.registry, input.listingBudget, input.listingNames);
   const visible = new Set([...input.registry.skills.keys()].filter((name) => listingText.includes(`- ${name}：`)));
   const reportRows = [...rows.values()]
     .filter((row) => row.total > 0)

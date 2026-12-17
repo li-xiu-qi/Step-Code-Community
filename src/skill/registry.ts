@@ -308,32 +308,64 @@ export function diffSkillRegistries(prev: SkillRegistry, next: SkillRegistry): S
 export const SKILL_LISTING_BUDGET = 8000;
 /** 压缩模式下单条描述截断长度。 */
 const COMPACT_DESC_MAX = 80;
+/**
+ * 压缩模式下“路由型 skill”的描述截断长度。
+ * 路由 skill 的描述是它全部子技能的唯一天然入口：砍到 80 字符后子技能就不可达，
+ * 所以给路由留更长的额度，叶子继续按 80 压缩。额度用完才整体降级。
+ */
+const ROUTER_DESC_MAX = 320;
 /** 省略提示行预留的预算，避免尾注本身把清单顶出预算。 */
 const OMIT_NOTE_RESERVE = 120;
 
 const LISTING_HEADER =
   '\n\n# 可用技能（懒加载）\n以下技能按需激活：用 skill 工具传入名称加载完整指令后再使用。\n';
 
-/** 渲染一条清单行。compact=true 时截断描述并省略 whenToUse。 */
-function renderSkillLine(s: SkillDefinition, compact: boolean): string {
-  const desc =
-    compact && s.description.length > COMPACT_DESC_MAX ? `${s.description.slice(0, COMPACT_DESC_MAX)}…` : s.description;
+/** 把 frontmatter 里 block scalar 的多行描述折成单行，避免一条清单行被换行拆散。 */
+function oneLine(text: string): string {
+  return text.replace(/\s*\n\s*/g, ' ').trim();
+}
+
+/** 渲染一条清单行。compact=true 时按 descMax 截断描述并省略 whenToUse。 */
+function renderSkillLine(s: SkillDefinition, compact: boolean, descMax: number = COMPACT_DESC_MAX): string {
+  const flat = oneLine(s.description);
+  const desc = compact && flat.length > descMax ? `${flat.slice(0, descMax)}…` : flat;
   const when = !compact && s.whenToUse !== undefined && s.whenToUse !== '' ? ` | 何时用：${s.whenToUse}` : '';
   return `- ${s.name}：${desc}${when}（路径：${s.dir}）`;
 }
 
 /**
  * 生成给 system prompt 的 skill 清单（懒加载：只放名称+描述+路径，不含正文）。
- * 加总量预算（默认 SKILL_LISTING_BUDGET）：超预算先逐条压缩描述（截断 + 去 whenToUse），
- * 仍超则逐条累加直到预算，省略靠后条目并在末尾注明省略数。
+ * 加总量预算（默认 SKILL_LISTING_BUDGET）：超预算按四级降级，
+ * ① 全量；② 叶子压到 80 字符、路由型 skill 保留 ROUTER_DESC_MAX；③ 全部压到 80；
+ * ④ 逐条累加直到预算，省略靠后条目并在末尾注明省略数。
+ * routerNames 给出“有子技能的路由 skill”，用于第②级。缺省时退化为原来的两级策略。
+ * only 给出时只展示这些名称，并严格按该顺序渲染（用于直接分发白名单与缓存稳定）。
  */
-export function skillListing(registry: SkillRegistry, budget: number = SKILL_LISTING_BUDGET): string {
+export function skillListing(
+  registry: SkillRegistry,
+  budget: number = SKILL_LISTING_BUDGET,
+  only?: readonly string[],
+  routerNames?: readonly string[],
+): string {
   if (registry.skills.size === 0) return '';
-  const defs = [...registry.skills.values()];
+  const defs =
+    only !== undefined && only.length > 0
+      ? only.map((name) => registry.skills.get(name)).filter((s): s is SkillDefinition => s !== undefined)
+      : [...registry.skills.values()];
+  if (defs.length === 0) return '';
 
   // 全量：预算内直接返回
   const fullBody = defs.map((s) => renderSkillLine(s, false)).join('\n');
   if (LISTING_HEADER.length + fullBody.length <= budget) return LISTING_HEADER + fullBody;
+
+  // 分级压缩：路由保留长描述，叶子压到 80。路由描述是子技能的唯一天然入口，不能被一刀切掉。
+  if (routerNames !== undefined && routerNames.length > 0) {
+    const routers = new Set(routerNames);
+    const tieredBody = defs
+      .map((s) => renderSkillLine(s, true, routers.has(s.name) ? ROUTER_DESC_MAX : COMPACT_DESC_MAX))
+      .join('\n');
+    if (LISTING_HEADER.length + tieredBody.length <= budget) return LISTING_HEADER + tieredBody;
+  }
 
   // 逐条压缩描述后仍在预算内 → 返回压缩版
   const compactLines = defs.map((s) => renderSkillLine(s, true));
@@ -386,7 +418,65 @@ export function expandSkillContent(def: SkillDefinition, args: string): string {
  * 渲染一次 skill 激活的注入文本（header + 展开正文 + footer）。
  * 供 skill 工具与 /skill 命令共用，保证两条激活路径注入格式一致。
  */
-export function renderSkillActivation(def: SkillDefinition, args: string): string {
+export function renderSkillActivation(
+  def: SkillDefinition,
+  args: string,
+  routeChildren?: readonly SkillDefinition[],
+): string {
   const header = `<step-skill-loaded name="${def.name}" source="${def.source}">\n`;
-  return `${header}${expandSkillContent(def, args)}\n</step-skill-loaded>\n\n以上为技能「${def.name}」的完整指令，请遵循执行。`;
+  const routeBlock = renderRouteChildrenBlock(routeChildren ?? []);
+  const routeSuffix = routeBlock === '' ? '' : `\n${routeBlock}`;
+  return `${header}${expandSkillContent(def, args)}${routeSuffix}\n</step-skill-loaded>\n\n以上为技能「${def.name}」的完整指令，请遵循执行。`;
+}
+
+/**
+ * 渲染 skill_routing_map 的子技能块：激活一个路由 skill 时，把它的直接子清单注入同一段
+ * step-skill-loaded 文本里。子技能仍走懒加载，这里只给名称与描述，不展开正文。
+ * 描述截断到 160 字符，避免一次激活注入过多内容。
+ */
+export function renderRouteChildrenBlock(children: readonly SkillDefinition[]): string {
+  if (children.length === 0) return '';
+  const lines = children.map((c) => `- ${c.name}：${truncateDescription(oneLine(c.description), 160)}`);
+  return `<step-skill-routes source="skill_routing_map">\n${lines.join('\n')}\n</step-skill-routes>`;
+}
+
+function truncateDescription(text: string, max: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= max) return trimmed;
+  return `${trimmed.slice(0, Math.max(0, max - 1))}…`;
+}
+
+/**
+ * 从 skill_routing_map 读某个路由 skill 的直接子技能名。找不到 map、读不了、没有子节点时
+ * 返回空数组；上层据此决定是否注入子技能块。数组去重并保持 map 里的声明顺序。
+ * 只返回直接子节点；若子节点本身是路由，激活它时会再拿它自己那一层，天然支持多层。
+ */
+export function skillRouteChildrenForConfig(
+  config: { skillRoutingMap?: string } | undefined,
+  cwd: string,
+  routerName: string,
+): string[] {
+  const mapPath = config?.skillRoutingMap;
+  if (mapPath === undefined || mapPath === '') return [];
+  const resolved = resolve(cwd, mapPath);
+  let map: unknown;
+  try {
+    map = JSON.parse(readFileSync(resolved, 'utf8')) as unknown;
+  } catch {
+    return [];
+  }
+  if (typeof map !== 'object' || map === null) return [];
+  const routing = (map as { routing?: unknown }).routing;
+  if (typeof routing !== 'object' || routing === null) return [];
+  const children = (routing as Record<string, unknown>)[routerName];
+  if (!Array.isArray(children)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const name of children) {
+    if (typeof name !== 'string' || name === '') continue;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
 }
