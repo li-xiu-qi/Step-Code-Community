@@ -1,9 +1,10 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { editFileTool } from '../../src/tools/edit.js';
 import type { ToolContext } from '../../src/tools/types.js';
+import { getToolOutputDirs, isPathWithin, TOOL_OUTPUT_DIR_ENV } from '../../src/tools/toolOutputDir.js';
 
 /**
  * 待办 #13：edit_file diff 截断提示曾是「Ctrl+O 展开」的假承诺——被截内容
@@ -12,17 +13,25 @@ import type { ToolContext } from '../../src/tools/types.js';
 
 let workDir: string;
 let fakeHome: string;
+let previousTestHome: string | undefined;
+let previousOutputOverride: string | undefined;
 
 beforeEach(() => {
   workDir = mkdtempSync(join(tmpdir(), 'editdiff-work-'));
   fakeHome = mkdtempSync(join(tmpdir(), 'editdiff-home-'));
+  previousTestHome = process.env.STEP_CODE_TEST_HOME;
+  previousOutputOverride = process.env[TOOL_OUTPUT_DIR_ENV];
   process.env.STEP_CODE_TEST_HOME = fakeHome;
+  delete process.env[TOOL_OUTPUT_DIR_ENV];
 });
 
 afterEach(() => {
   rmSync(workDir, { recursive: true, force: true });
   rmSync(fakeHome, { recursive: true, force: true });
-  delete process.env.STEP_CODE_TEST_HOME;
+  if (previousTestHome === undefined) delete process.env.STEP_CODE_TEST_HOME;
+  else process.env.STEP_CODE_TEST_HOME = previousTestHome;
+  if (previousOutputOverride === undefined) delete process.env[TOOL_OUTPUT_DIR_ENV];
+  else process.env[TOOL_OUTPUT_DIR_ENV] = previousOutputOverride;
 });
 
 const ctx = (): ToolContext => ({ cwd: workDir });
@@ -66,7 +75,8 @@ describe('edit_file diff 截断：完整 diff 落盘替代 Ctrl+O 假承诺', ()
     expect(res2.isError).toBeFalsy();
     const text = res2.content;
     expect(text).toContain('more changes hidden');
-    expect(text).toContain('完整 diff 已存 .step-code/tool-output/edit-diff-');
+    expect(text).toContain(`完整 diff 已存 ${getToolOutputDirs(workDir).toolOutput}`);
+    expect(text).toContain('edit-diff-');
     expect(text).not.toContain('Ctrl+O to expand');
   });
 
@@ -79,9 +89,10 @@ describe('edit_file diff 截断：完整 diff 落盘替代 Ctrl+O 假承诺', ()
       { path: f, old_string: oldText, new_string: newText },
       ctx(),
     );
-    const m = res.content.match(/完整 diff 已存 (\.step-code\/tool-output\/\S+)/);
+    const m = res.content.match(/完整 diff 已存 (\S+edit-diff-\S+\.log)/);
     expect(m).toBeTruthy();
-    const saved = join(workDir, m![1]!);
+    const saved = m![1]!;
+    expect(isPathWithin(workDir, saved)).toBe(false);
     expect(existsSync(saved)).toBe(true);
     const full = readFileSync(saved, 'utf8');
     // 末簇的改动（必在预览截断之外）在落盘文件中完整存在
@@ -96,5 +107,21 @@ describe('edit_file diff 截断：完整 diff 落盘替代 Ctrl+O 假承诺', ()
     expect(res.isError).toBeFalsy();
     expect(res.content).not.toContain('完整 diff 已存');
     expect(existsSync(join(workDir, '.step-code', 'tool-output'))).toBe(false);
+  });
+
+  it('现有项目 .step-code/tool-output 目录显式选择本地存储并返回相对路径', async () => {
+    const f = join(workDir, 'big.txt');
+    const { oldText, newText } = bigEdit();
+    writeFileSync(f, oldText, 'utf8');
+    mkdirSync(join(workDir, '.step-code', 'tool-output'), { recursive: true });
+
+    const res = await editFileTool.execute(
+      { path: f, old_string: oldText, new_string: newText },
+      ctx(),
+    );
+    const m = res.content.match(/完整 diff 已存 (\.step-code\/tool-output\/\S+\.log)/);
+    expect(m).toBeTruthy();
+    expect(isPathWithin(workDir, resolve(workDir, m![1]!))).toBe(true);
+    expect(existsSync(resolve(workDir, m![1]!))).toBe(true);
   });
 });

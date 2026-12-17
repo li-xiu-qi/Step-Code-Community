@@ -101,10 +101,15 @@ export class FileGuard {
     try {
       const st = statSync(absPath);
       if (st.mtimeMs !== snap.mtimeMs || st.size !== snap.size) {
+        // 给出变化幅度：模型据此判断是「无关的小改动（补了个换行）可以直接重试」，
+        // 还是「结构变了必须重读」。只报「被修改过」时两种情形长得一样，
+        // 模型一律重读，代价是整轮上下文重发。
+        const delta = st.size - snap.size;
+        const trend = delta === 0 ? '大小未变' : `大小 ${snap.size} → ${st.size} 字节（${delta > 0 ? '+' : ''}${delta}）`;
         return {
           kind: 'stale',
           message:
-            `文件自上次读取后已被修改（外部变更，可能是用户编辑器或其他进程）。` +
+            `文件自上次读取后已被修改（外部变更，可能是用户编辑器或其他进程）：${trend}。` +
             `请重新使用 read_file 读取最新内容，然后再进行编辑。`,
         };
       }

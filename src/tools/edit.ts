@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { resolvePath } from './fsutil.js';
 import { fail, ok, type ToolDef } from './types.js';
 import { renderDiffClustered } from '../chat/diffView.js';
+import { getToolOutputDirs, readableToolOutputPath } from './toolOutputDir.js';
 
 /** edit 结果预览的 diff 主体最大行数（折叠上限，超出附「N more changes hidden」）。 */
 const EDIT_DIFF_MAX_LINES = 40;
@@ -83,12 +84,12 @@ function diagnoseMiss(text: string, oldStr: string): string {
 }
 
 /**
- * 完整 diff 落盘到 `.step-code/tool-output/edit-diff-*.log`，返回相对 cwd 的路径。
+ * 完整 diff 落盘到共享工具输出目录，返回模型可直接读取的路径。
  * 磁盘不可写等失败返回 null（调用方退回原提示文案）。超出保留数按 mtime 删最旧。
  */
 function saveFullDiff(cwd: string, content: string): string | null {
   try {
-    const dir = join(cwd, '.step-code', 'tool-output');
+    const dir = getToolOutputDirs(cwd).toolOutput;
     mkdirSync(dir, { recursive: true });
     const now = new Date();
     const p = (n: number, w = 2): string => String(n).padStart(w, '0');
@@ -109,7 +110,7 @@ function saveFullDiff(cwd: string, content: string): string | null {
         // 被占用或已删：跳过
       }
     }
-    return `.step-code/tool-output/${name}`;
+    return readableToolOutputPath(cwd, join(dir, name));
   } catch {
     return null;
   }
@@ -156,11 +157,21 @@ export const editFileTool: ToolDef<z.infer<typeof schema>> = {
   async execute(input, ctx) {
     const abs = resolvePath(ctx.cwd, input.path);
 
-    // Stale Guard：检查文件是否被读过、是否在上次读取后被修改
+    // Stale Guard：检查文件是否被读过、是否在上次读取后被修改。
+    //
+    // edit 不要求「先读过」：`old_string` 能匹配上，本身就是「模型知道文件内容」的证明，
+    // 匹配不上会在下面自然报「未找到」。而「必须先 read_file」这条门槛挡掉的多是
+    // 模型从 grep / bash 输出、或上下文里已有的读取结果知道内容的情形——实测 1,605 次
+    // edit 失败里 657 次（41%）是这条，每次都要多跑一轮 read_file 才能继续，代价是
+    // 一整轮上下文重发。它也没防住真正的风险：凭记忆写 old_string 的情况，先读一遍
+    // 同样可能记错，而「不唯一」「未找到」两道检查已经在下面兜着。
+    //
+    // 保留的是 stale 与 protected：读过之后文件被外部改动，说明模型的认知已经过时，
+    // 继续改会覆盖别人的修改，这一条不能放。
     const guard = ctx.fileGuard;
     if (guard) {
-      const verdict = guard.check(abs);
-      if (verdict.kind === 'not-read' || verdict.kind === 'stale' || verdict.kind === 'protected') {
+      const verdict = guard.check(abs, { requireRead: false });
+      if (verdict.kind === 'stale' || verdict.kind === 'protected') {
         return fail(verdict.message);
       }
     }
