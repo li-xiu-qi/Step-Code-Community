@@ -40,11 +40,13 @@ function todoWritePair(
 }
 
 /**
- * 构造正文足够长（≥ MICRO_MIN_CONTENT_TOKENS）的 tool_result，用于验证 micro 清理行为。
- * micro 压缩有净收益门槛：短结果不清，故验证「会清」的用例必须用大结果。
+ * 构造正文足够长（≥ MICRO_MIN_CONTENT_TOKENS，且超过头尾保留预算之和）的 tool_result，
+ * 用于验证 micro 清理行为。micro 压缩有净收益门槛：短结果不清，故验证「会清」的用例必须用大结果。
+ *
+ * 头尾各放一个可识别标记（HEAD-/TAIL-），便于断言头尾保留真的生效。
  */
 function bigToolResultMsg(id: string, marker = 'DATA'): StoredMessage {
-  return toolResultMsg(id, `${marker} `.repeat(200));
+  return toolResultMsg(id, `HEAD-${marker}${'x'.repeat(40000)}TAIL-${marker}`);
 }
 
 /** 构造一条「文本 + 图片」的用户消息，图片 source.data 取传入值（base64 或 stepref）。 */
@@ -205,7 +207,11 @@ describe('microCompact', () => {
     const { messages, clearedCount } = microCompact(msgs, 2);
     expect(clearedCount).toBe(2);
     const first = messages[0]!.message.content as Anthropic.ToolResultBlockParam[];
-    expect(first[0]!.content).toContain('已清理');
+    const firstBody = first[0]!.content as string;
+    expect(firstBody).toContain('中部已修剪'); // 中间换标记，不是整体占位
+    expect(firstBody).toContain('HEAD-OLD-A'); // 头部保留
+    expect(firstBody).toContain('TAIL-OLD-A'); // 尾部保留
+    expect(firstBody.length).toBeLessThan(6000); // 修剪后远小于原文
     const last = messages[3]!.message.content as Anthropic.ToolResultBlockParam[];
     expect(last[0]!.content).toBe('RECENT-C');
   });

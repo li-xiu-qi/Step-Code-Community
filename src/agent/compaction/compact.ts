@@ -115,11 +115,53 @@ export const COMPACT_USER_MESSAGE_MAX_TOKENS = 20_000;
 export const COMPACT_USER_MESSAGE_HEAD_TOKENS = 2_000;
 
 /**
- * micro 压缩的单条 tool_result 最小正文 token 门槛（默认 100）。
- * 低于此值的结果清掉省不下什么（还要塞一条占位文本），净收益接近零甚至为负，
- * 白白击穿缓存前缀并丢掉可能有用的短结果（如 exit code、单行路径）。
+ * micro 压缩的单条 tool_result 最小正文 token 门槛（默认 8192）。
+ *
+ * 旧值 100 的来路是「能省就清」，实测口径失真：清掉一条 100 token 的结果要塞一条占位文本，
+ * 净收益接近零，还白白击穿缓存前缀、丢掉可能有用的短结果（exit code、单行路径）。
+ * 8192 与头尾保留预算（4096 + 1024 字符）配套：低于此值的结果清不下东西，高于此值
+ * 才既有中间可修剪、修剪后也确实省得下 token。溢出保命路径仍可显式传低值（见 loop.ts）。
  */
-export const MICRO_MIN_CONTENT_TOKENS = 100;
+export const MICRO_MIN_CONTENT_TOKENS = 8192;
+
+/**
+ * micro 压缩的头尾保留预算（字符）。
+ *
+ * 旧实现把整条正文替换为占位符，exit code、关键路径、报错栈的最内层这些**只在头尾出现**的
+ * 高频价值信息被一起清掉。头尾保留后它们能活过压缩：头部是结构信息（命令回显、文件头），
+ * 尾部是结论（汇总行、错误栈、退出码）。
+ */
+export const MICRO_PRUNE_HEAD_CHARS = 4096;
+export const MICRO_PRUNE_TAIL_CHARS = 1024;
+
+/** 修剪标记的稳定前缀。已修剪过的正文靠它被识别，避免二次修剪把标记修进标记。 */
+const MICRO_PRUNE_MARKER_HEAD = '工具结果中部已修剪';
+
+/** 修剪标记：报出原结果体量与保留策略。历史里没有第二份内容，故不给取回路径，只给量级。 */
+function microPruneMarker(originalChars: number): string {
+  return (
+    `\n\n[... ${MICRO_PRUNE_MARKER_HEAD}：原结果共 ${String(originalChars)} 字符，` +
+    `保留头 ${String(MICRO_PRUNE_HEAD_CHARS)} + 尾 ${String(MICRO_PRUNE_TAIL_CHARS)} ...]\n\n`
+  );
+}
+
+/**
+ * tool_result 正文的 token 度量：字符串按文本算，块数组按「文本块计文本 + 图片计常数」算。
+ *
+ * 不用 JSON.stringify：那会把 base64 图片数据当普通文本计，一张 1MB 的图虚增几十万 token，
+ * 门槛就永远失真。图片按 PER_IMAGE_TOKENS 计（其视觉成本与 base64 长度无关）。
+ */
+function toolResultBodyTokens(body: Anthropic.ToolResultBlockParam['content']): number {
+  if (typeof body === 'string') return estimateTextTokens(body);
+  if (!Array.isArray(body)) return 0;
+  let tokens = 0;
+  for (const b of body) {
+    if (b.type === 'text') tokens += estimateTextTokens(b.text);
+    else if (b.type === 'image') tokens += PER_IMAGE_TOKENS;
+    else tokens += estimateTextTokens(JSON.stringify(b));
+  }
+  return tokens;
+}
 
 /**
  * 保真块占「被压缩段」token 的上限份额（默认 0.6）。
@@ -313,9 +355,14 @@ export interface MicroCompactCacheGate {
  * 只改内层 message 的正文、不删消息、不动信封元数据，tool_use↔tool_result 配对结构不变。
  * 返回新数组，不改动入参。
  *
- * 只清正文估算 ≥ minContentTokens（默认 100）的块：更小的结果清掉几乎省不下 token
+ * 只处理正文估算 ≥ minContentTokens（默认 8192）的块：更小的结果清掉几乎省不下 token
  * （还要塞一条占位文本），净收益接近零，却白白丢掉可能有用的短结果（exit code、单行路径）
  * 并击穿缓存前缀。
+ *
+ * **字符串正文头尾保留，块数组整体占位**：字符串切得开，保留头 4096 + 尾 1024 字符、
+ * 中间换标记；块数组（read_media 回传的图片等）没有可切的「中间」，维持整体替换。
+ * 正文短于头尾预算之和时没有中间可清，同样整体替换——只有显式调低 minContentTokens
+ * 的溢出保命路径会走到这一支（默认门槛下，token 达标必然伴随字符数超过预算和）。
  *
  * prompt cache 注意：原地改写历史内容会使该位置之后的缓存前缀全部失效——这不是「对缓存友好」的操作。
  * 故传入 cacheGate 时，仅当缓存已冷（距上次活动 ≥ cacheColdMs）才执行改写；缓存仍热时跳过（返回
@@ -345,10 +392,24 @@ export function microCompact(
     let changed = false;
     const content = msg.content.map((block) => {
       if (block.type !== 'tool_result' || block.content === CLEARED_PLACEHOLDER) return block;
+      const body = block.content;
+      // 已修剪过的正文带标记：跳过，不把标记修进标记（二次修剪只会丢头尾）
+      if (typeof body === 'string' && body.includes(MICRO_PRUNE_MARKER_HEAD)) return block;
       // 净收益门槛：小结果不值得清（省不下 token，还丢信息 + 击穿缓存）
-      if (estimateTextTokens(JSON.stringify(block.content ?? '')) < minContentTokens) return block;
+      if (toolResultBodyTokens(body) < minContentTokens) return block;
       clearedCount++;
       changed = true;
+      // 字符串正文：头尾保留。token 达标时字符数必然超过头尾预算之和（token 数恒 ≤ 字符数），
+      // 故这一支在默认门槛下一定有中间可挖；显式调低门槛的保命路径才可能落到整体替换。
+      if (typeof body === 'string' && body.length > MICRO_PRUNE_HEAD_CHARS + MICRO_PRUNE_TAIL_CHARS) {
+        return {
+          ...block,
+          content:
+            body.slice(0, MICRO_PRUNE_HEAD_CHARS) +
+            microPruneMarker(body.length) +
+            body.slice(body.length - MICRO_PRUNE_TAIL_CHARS),
+        };
+      }
       return { ...block, content: CLEARED_PLACEHOLDER };
     });
     return changed ? { ...sm, message: { ...msg, content } } : sm;
