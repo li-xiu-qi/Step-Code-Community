@@ -48,7 +48,7 @@ async function makeChat(): Promise<Harness> {
   const config = { provider: 'test', tui: {}, compaction: {}, subagent: {} } as never;
   const chat = new PiChat({
     provider: {} as never,
-    systemPrefix: '',
+    buildSystemPrefix: () => '',
     agentsMd: '',
     skillsRef: { current: [] as never },
     subagentRegistry: new Map(),

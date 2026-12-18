@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { mapBlocksDeep, type AnyContentBlock, type StoredMessage } from '../agent/message.js';
 import type { PermissionMode } from '../agent/permission/mode.js';
+import type { WorkMode } from '../agent/systemPrompt.js';
 import {
   applyWireEvent,
   closeDanglingToolUse,
@@ -81,6 +82,8 @@ export interface SessionData extends SessionMeta {
   team?: import('../agent/team/mode.js').TeamSnapshot;
   /** 权限模式快照（会话级，随会话持久化；恢复时读回，旧快照缺失回退启动默认）。 */
   mode?: PermissionMode;
+  /** 工作模式快照（会话级，随会话持久化；恢复时读回，旧快照缺失回退启动默认）。 */
+  workMode?: WorkMode;
   /** 会话级思考深度覆盖（'off' / 档位名，如 'low' / 'medium' / 'high'），undefined = 回退 config 默认。 */
   thinkOverride?: string;
   /** 会话级 Plan 模式。 */

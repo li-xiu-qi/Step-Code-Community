@@ -407,6 +407,8 @@ const zh = {
   'app.permission.current': '当前权限模式：{mode}（可用：manual/auto/yolo）',
   'app.permission.yolo': '权限模式已切换为：yolo（全部放行）',
   'app.permission.auto': '权限模式已切换为：auto（写放行，bash 需确认）',
+  'app.workMode.current': '当前工作模式：{mode}（{label}）。可选：code / writing',
+  'app.workMode.switched': '工作模式已切换为：{mode}（{label}）',
 
   // --- /provider add 渠道向导（ProviderWizard）---
   'providerWizard.title': '添加服务商渠道',
@@ -636,6 +638,9 @@ const zh = {
   'cmd.permission.mode.manual': '手动审批（全部需确认）',
   'cmd.permission.mode.auto': '自动放行（写放行，bash 需确认）',
   'cmd.permission.mode.yolo': '全部放行',
+  'cmd.mode': '显示或切换工作模式：/mode [code|writing]',
+  'cmd.mode.mode.code': '代码模式',
+  'cmd.mode.mode.writing': '写作模式',
   'cmd.yolo': '切到 yolo 模式（全部放行）',
   'cmd.auto': '切到 auto 模式（写放行，bash 需确认）',
   'cmd.plan': '切换计划模式：只读调查并产出计划，经你确认后才执行',
@@ -1242,6 +1247,8 @@ const en: Record<keyof typeof zh, string> = {
   'app.permission.current': 'Current permission mode: {mode} (available: manual/auto/yolo)',
   'app.permission.yolo': 'Permission mode switched to: yolo (allow all)',
   'app.permission.auto': 'Permission mode switched to: auto (writes allowed, bash needs approval)',
+  'app.workMode.current': 'Current work mode: {mode} ({label}). Available: code / writing',
+  'app.workMode.switched': 'Work mode switched to: {mode} ({label})',
 
   'providerWizard.title': 'Add provider channel',
   'providerWizard.ask.path': 'Choose how to add the channel',
@@ -1452,6 +1459,9 @@ const en: Record<keyof typeof zh, string> = {
   'cmd.permission.mode.manual': 'Manual approval (all require confirmation)',
   'cmd.permission.mode.auto': 'Auto-allow (writes allowed, bash needs approval)',
   'cmd.permission.mode.yolo': 'Allow all',
+  'cmd.mode': 'Show or switch work mode: /mode [code|writing]',
+  'cmd.mode.mode.code': 'Code mode',
+  'cmd.mode.mode.writing': 'Writing mode',
   'cmd.yolo': 'Switch to yolo mode (allow all)',
   'cmd.auto': 'Switch to auto mode (writes allowed, bash needs approval)',
   'cmd.plan': 'Toggle plan mode: read-only investigation and a plan, executed only after your confirmation',

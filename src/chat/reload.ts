@@ -128,6 +128,7 @@ export function diffConfig(oldCfg: StepCodeConfig, newCfg: StepCodeConfig): Conf
   diffScalar(out, 'language', oldCfg.language ?? 'zh', newCfg.language ?? 'zh');
   // 权限模式默认值只在启动/新会话时读取（运行态模式是 App 的会话 state，/reload 不动它）→ 一次性固化字段
   diffScalar(out, 'permission_mode', oldCfg.permissionMode, newCfg.permissionMode, { restart: true });
+  diffScalar(out, 'work_mode', oldCfg.workMode, newCfg.workMode, { restart: true });
   // proxy 只在启动时注入 HTTPS_PROXY（环境变量 > config > 直连）→ 一次性固化字段
   diffScalar(out, 'proxy', oldCfg.proxy, newCfg.proxy, { restart: true });
   diffScalar(out, 'agents_md_max_bytes', oldCfg.agentsMdMaxBytes, newCfg.agentsMdMaxBytes, { restart: true });

@@ -63,6 +63,16 @@ export const SLASH_COMMANDS: SlashCommand[] = [
         .map((m) => ({ value: m, description: t('cmd.permission.mode.' + m) }));
     },
   },
+  {
+    name: 'mode',
+    describe: 'cmd.mode',
+    getArgumentCompletions: (partial) => {
+      const q = partial.toLowerCase();
+      return ['code', 'writing']
+        .filter((m) => q === '' || m.startsWith(q))
+        .map((m) => ({ value: m, description: t(`cmd.mode.mode.${m}`) }));
+    },
+  },
   { name: 'yolo', describe: 'cmd.yolo' },
   { name: 'auto', describe: 'cmd.auto' },
   { name: 'plan', describe: 'cmd.plan' },
@@ -244,7 +254,7 @@ const INSTANT_WHEN_BUSY: ReadonlySet<string> = new Set(['help', 'goal', 'team', 
  * think：无参显示当前档位（busy 时退化为文本展示），带参切换会话级思考深度，故排队到回合边界。
  * compact-model：无参查询当前压缩绑定（只读），带参切换会话级压缩模型，故排队到回合边界。
  */
-const QUERY_WHEN_NO_ARGS: ReadonlySet<string> = new Set(['model', 'provider', 'permission', 'skill', 'think', 'resume', 'compact-model']);
+const QUERY_WHEN_NO_ARGS: ReadonlySet<string> = new Set(['model', 'provider', 'permission', 'mode', 'skill', 'think', 'resume', 'compact-model']);
 
 /**
  * busy 时的命令分流（判据：是否改动当前 turn 依赖的状态）。

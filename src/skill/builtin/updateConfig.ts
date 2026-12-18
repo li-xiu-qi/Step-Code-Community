@@ -42,6 +42,7 @@ const UPDATE_CONFIG_BODY = `# update-config：step-code 自身配置的查询与
 | max_tokens | number | 65536 | 单次响应最大输出 token。启用 thinking 时需满足 max_tokens - budget ≥ 2048 |
 | language | string | "zh" | 界面语言，仅 "zh" / "en" 合法，其他值按 "zh"。只影响给人看的文案 |
 | permission_mode | string | "manual" | 权限模式默认值，仅 "manual" / "auto" / "yolo" 合法，其他值 loadConfig 报错。优先级：命令行 --yolo/--auto > 本键 > 恢复会话存储的模式 > "manual"。运行态 /permission、/yolo 切换不回写本键 |
+| work_mode | string | "code" | 工作模式默认值，仅 "code" / "writing" 合法，其他值 loadConfig 报错。优先级：命令行 --mode > 本键 > 恢复会话存储的 workMode > "code"。运行态 /mode 切换不回写本键 |
 | proxy | string | 无（直连） | 代理 URL（http:// 或 https:// 开头，其他值 loadConfig 报错）。生效优先级：环境变量 HTTPS_PROXY > 本键 > 直连。全局请求经 Node 内置代理机制生效；NO_PROXY 可排除指定域名。只在启动时读取，/reload 改本键需重启生效 |
 | agents_paths | string[] | 无 | AGENTS.md 自定义加载路径，配置后完全覆盖默认收集。支持 ~ 与相对 cwd 路径 |
 | agents_md_max_bytes | number | 32768 | AGENTS.md 总字节预算；0 或负数 = 禁用加载 |

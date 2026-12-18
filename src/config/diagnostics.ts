@@ -34,6 +34,7 @@ export const CONFIG_TOP_LEVEL_KEYS = [
   'tools',
   'language',
   'permission_mode',
+  'work_mode',
   'proxy',
   'agents_paths',
   'agents_md_max_bytes',

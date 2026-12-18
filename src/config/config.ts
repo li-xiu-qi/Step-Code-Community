@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import type { PermissionMode } from '../agent/permission/mode.js';
+import type { WorkMode } from '../agent/systemPrompt.js';
 import { type AdvisorConfig, resolveAdvisorConfig } from '../agent/advisor/config.js';
 import { CAPABILITY_KEYS } from '../provider/capability-registry.js';
 import { t, type Locale } from '../i18n.js';
@@ -398,6 +399,12 @@ export interface StepCodeConfig {
    */
   permissionMode?: PermissionMode;
   /**
+   * 工作模式默认值（config.toml work_mode）。缺省 code（键不进结果对象，行为与之前一致）。
+   * 生效优先级：CLI --mode > 本键 > 恢复会话存储的 workMode > 'code'。
+   * 运行态 /mode 切换不回写本键。
+   */
+  workMode?: WorkMode;
+  /**
    * 代理 URL（config.toml proxy，如 http://127.0.0.1:7892）。启动时注入 HTTPS_PROXY
    * （环境变量已存在则不覆盖：环境变量 > 本键 > 直连），全局 fetch 经 Node 内置
    * NODE_USE_ENV_PROXY 机制生效。只在启动时读取（reload 标 restart）。
@@ -684,6 +691,7 @@ interface TomlConfigShape {
   tools?: unknown;
   language?: unknown;
   permission_mode?: unknown;
+  work_mode?: unknown;
   proxy?: unknown;
   agents_paths?: unknown;
   agents_md_max_bytes?: unknown;
@@ -1555,6 +1563,9 @@ export function loadConfig(
   // 权限模式默认值：未配置时键不进结果对象；非法值抛配置错误（安全相关，不静默吞）
   const permissionMode = resolvePermissionMode(toml.permission_mode);
   if (permissionMode !== undefined) cfg.permissionMode = permissionMode;
+  // 工作模式默认值：未配置时键不进结果对象；非法值抛配置错误（与 permission_mode 同一口径）
+  const workMode = resolveWorkMode(toml.work_mode);
+  if (workMode !== undefined) cfg.workMode = workMode;
   // 代理 URL：未配置时键不进结果对象；形态非法抛配置错误（doctor 复用抛错路径 exit 1）
   const proxy = resolveProxy(toml.proxy);
   if (proxy !== undefined) cfg.proxy = proxy;
@@ -1597,6 +1608,19 @@ export function resolvePermissionMode(raw: unknown): PermissionMode | undefined 
   if (raw === undefined) return undefined;
   if (raw === 'manual' || raw === 'auto' || raw === 'yolo') return raw;
   throw new Error(`permission_mode=${JSON.stringify(raw)} 非法（可用：manual | auto | yolo）。`);
+}
+
+/**
+ * 从 config.toml 顶层 work_mode 字段解析工作模式默认值。纯函数，便于单测。
+ * 未配置返回 undefined（键不进结果对象，缺省 code 由消费方落）；合法值原样返回；
+ * 非法值抛配置错误（与 permission_mode 同一口径，doctor 复用本抛错路径 exit 1）。
+ * @param raw config.toml 里 work_mode 的原始值（可能为 undefined / 非字符串）。
+ * @throws 值存在但不是 'code' | 'writing'。
+ */
+export function resolveWorkMode(raw: unknown): WorkMode | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === 'code' || raw === 'writing') return raw;
+  throw new Error(`work_mode=${JSON.stringify(raw)} 非法（可用：code | writing）。`);
 }
 
 /**

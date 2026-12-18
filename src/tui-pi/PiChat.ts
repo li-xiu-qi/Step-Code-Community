@@ -29,6 +29,7 @@ import { logDebug } from '../utils/logger.js';
 import type { StreamEvent } from '../agent/background/manager.js';
 import { emitTerminalNotification } from '../agent/background/terminal-notify.js';
 import { decide, planModeDenyReason, type PermissionMode } from '../agent/permission/mode.js';
+import type { WorkMode } from '../agent/systemPrompt.js';
 import { createSubagentRunner } from '../agent/subagent/runner.js';
 import { buildAgentRegistry, mergePluginAgents, type PluginAgentSource } from '../agent/subagent/registry.js';
 import type { RunSubagentFn } from '../agent/subagent/types.js';
@@ -152,7 +153,7 @@ import { c, editorTheme } from './theme.js';
 /** PiChat 的构造依赖。 */
 export interface PiChatDeps {
   provider: ChatProvider;
-  systemPrefix: string;
+  buildSystemPrefix: (mode: WorkMode) => string;
   agentsMd: string;
   skillsRef: { current: SkillRegistry };
   subagentRegistry: Map<string, AgentDefinition>;
@@ -162,6 +163,8 @@ export interface PiChatDeps {
   model: string;
   config: StepCodeConfig;
   initialMode: PermissionMode;
+  /** 启动时按 flag > config > session > code 解析好的初始工作模式；缺省回退 session.workMode ?? 'code'。 */
+  initialWorkMode?: WorkMode;
   /** Plugin sessionStart 指定的 skill 名列表（启动时自动激活）。 */
   sessionStartSkills?: string[];
   /** 插件贡献的 agent 来源（id + agentDirs）：传给 subagent runner，reload 时也要合入。 */
@@ -443,6 +446,7 @@ export class PiChat {
   /** 配置里当前的默认模型指针（写回时用来跳过无变化的写入）。 */
   private defaultModelPointer: string | undefined;
   private mode: PermissionMode;
+  private workMode: WorkMode;
   private planMode = false;
   /** 进 plan 模式前的权限模式，批准计划后恢复。 */
   private prePlanMode: PermissionMode | null = null;
@@ -610,6 +614,7 @@ export class PiChat {
     this.thinkOverride = deps.session.thinkOverride;
     this.defaultModelPointer = deps.config.modelAlias ?? deps.config.model;
     this.mode = deps.initialMode;
+    this.workMode = deps.initialWorkMode ?? deps.session.workMode ?? 'code';
     this.planMode = deps.session.planMode ?? false;
     // 待发队列随会话恢复：上次退出时排着队没发出去的内容，接回来等本轮结束照常自动发送。
     // 不在这里立刻起回合——启动这一刻用户可能正要输别的（与后台通知补投同一考虑）。
@@ -640,6 +645,7 @@ export class PiChat {
 
     this.status = new StatusLine({
       mode: this.mode,
+      workMode: this.workMode,
       planMode: this.planMode,
       model: this.modelLabel,
       thinking: this.thinkOverride,
@@ -1137,6 +1143,7 @@ export class PiChat {
     const running = this.background.list().filter((t) => t.status === 'running');
     this.status.setState({
       mode: this.mode,
+      workMode: this.workMode,
       model: this.modelLabel,
       thinking: this.thinkOverride,
       maxContextSize: this.maxContextSize,
@@ -1632,6 +1639,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     if (this.history.length > 0) this.sawContent = true;
     this.session.todos = [...this.todos.items];
     this.session.mode = this.mode;
+    this.session.workMode = this.workMode;
     this.session.model = this.currentAlias ?? this.model;
     this.session.thinkOverride = this.thinkOverride;
     this.session.planMode = this.planMode;
@@ -2589,6 +2597,10 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
       case 'permission':
         if (args === 'manual' || args === 'auto' || args === 'yolo') this.changeMode(args);
         else this.push({ kind: 'note', text: `当前权限模式：${this.mode}（可用 manual / auto / yolo）` });
+        return;
+
+      case 'mode':
+        this.changeWorkMode(args);
         return;
 
       case 'yolo':
@@ -3829,6 +3841,26 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     this.push({ kind: 'note', text: `权限模式：${mode}` });
   }
 
+  private changeWorkMode(arg: string): void {
+    const next = arg.trim().toLowerCase();
+    if (next === 'code' || next === 'writing') {
+      this.workMode = next;
+      // 下一轮 composeSystem 经 buildSystemPrefix(this.workMode) 取新前缀，无需重建 provider。
+      // 与 /permission 一致不回写 config.toml：常驻默认须由用户显式编辑 work_mode。
+      this.syncStatus();
+      this.persist();
+      this.push({
+        kind: 'note',
+        text: t('app.workMode.switched', { mode: this.workMode, label: t(`cmd.mode.mode.${this.workMode}`) }),
+      });
+      return;
+    }
+    this.push({
+      kind: 'note',
+      text: t('app.workMode.current', { mode: this.workMode, label: t(`cmd.mode.mode.${this.workMode}`) }),
+    });
+  }
+
   private togglePlanMode(): void {
     if (this.planMode) {
       this.planMode = false;
@@ -3992,7 +4024,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
         ? memorySection(scanMemory(this.deps.ctx.cwd))
         : '';
       const system = composeSystem({
-        prefix: this.deps.systemPrefix,
+        prefix: this.deps.buildSystemPrefix(this.workMode),
         skills,
         subagents,
         agentsMd: this.deps.agentsMd,
@@ -4022,7 +4054,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
         this.contextTokenCache = { key: cacheKey, counts: tokenCounts };
       }
       const report = generateContextReport({
-        prefix: this.deps.systemPrefix,
+        prefix: this.deps.buildSystemPrefix(this.workMode),
         skills,
         subagents,
         agentsMd: this.deps.agentsMd,
@@ -4677,7 +4709,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
       const compaction = this.compactionBinding;
       // 压缩请求使用父会话的 system prompt + tools → 前缀同构 → 命中 prompt cache
       const compactionSystem = composeSystem({
-        prefix: this.deps.systemPrefix,
+        prefix: this.deps.buildSystemPrefix(this.workMode),
         skills: skillListingForConfig(this.deps.skillsRef.current, this.deps.config, this.deps.ctx.cwd),
         subagents: subagentListing([...this.deps.subagentRegistry.values()]),
         agentsMd: this.deps.agentsMd,
@@ -5000,6 +5032,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     // 模型看得见一个本轮没人搜过的工具。
     clearDynamicTools();
     this.mode = data.mode ?? this.mode;
+    this.workMode = data.workMode ?? this.workMode;
     this.planMode = data.planMode ?? false;
     this.thinkOverride = data.thinkOverride;
     // 待办清单随会话落盘却从不恢复：不补会让 resume 串到残留的源会话 todos。
@@ -5553,7 +5586,7 @@ ${task.output === '' ? '（暂无输出）' : task.output}`,
     await this.sessionStartReady;
 
     const system = composeSystem({
-      prefix: this.deps.systemPrefix,
+      prefix: this.deps.buildSystemPrefix(this.workMode),
       skills: skillListingForConfig(this.deps.skillsRef.current, this.deps.config, this.deps.ctx.cwd),
       subagents: subagentListing([...this.deps.subagentRegistry.values()]),
       agentsMd: this.deps.agentsMd,

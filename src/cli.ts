@@ -22,6 +22,7 @@ program
   .option('-C, --cwd <dir>', '指定工作目录，默认当前目录')
   .option('-y, --yolo', '权限模式 yolo：全部工具放行，从不确认')
   .option('--auto', '权限模式 auto：写文件放行，bash 需确认')
+  .option('--mode <mode>', '工作模式：code（默认）或 writing')
   .option('-c, --continue', '恢复本工作目录下最近的一个会话')
   .option('--session <id>', '恢复指定 id 的会话')
   .option('-r, --resume [id]', '恢复会话：带 id 直接恢复；不带 id 打开交互选择器')

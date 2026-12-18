@@ -7,7 +7,7 @@
  * 与 loadConfig 的关系：两者共用 diagnostics.ts 的同一份警告规则，差别只在入口与时机——
  * 本模块对**指定路径**做校验（可在覆盖写入前先验一份草稿），loadConfig 只读固定路径且
  * 在启动时自检。语义校验复用 config.ts 导出的校验件：resolveThinkingConfig /
- * resolvePermissionMode / resolveProxy 是 loadConfig 会抛配置错误的环节，原样复用其报错；
+ * resolvePermissionMode / resolveWorkMode / resolveProxy 是 loadConfig 会抛配置错误的环节，原样复用其报错；
  * 其余 resolver 对非法值静默跳过/钳制，统一降级为警告（未知顶层键、非法渠道 type、
  * 别名引用不可用渠道、hooks 非法 event 等），不改变既有加载行为。
  */
@@ -15,7 +15,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
-import { resolvePermissionMode, resolveProxy, resolveThinkingConfig, type ModelEntry, type ProviderEntry } from './config.js';
+import { resolvePermissionMode, resolveProxy, resolveThinkingConfig, resolveWorkMode, type ModelEntry, type ProviderEntry } from './config.js';
 import { collectConfigWarnings, formatWarningZh } from './diagnostics.js';
 
 /** 1x1 像素浅绿色 PNG（base64）：实测 image_in 能力用。 */
@@ -255,6 +255,8 @@ export async function runDoctorConfig(
     resolveThinkingConfig(t['thinking'], maxTokens);
     // permission_mode 非法值同属 loadConfig 抛错路径（安全相关配置，不降级为警告）
     resolvePermissionMode(t['permission_mode']);
+    // work_mode 非法值同属 loadConfig 抛错路径
+    resolveWorkMode(t['work_mode']);
     // proxy 形态非法同属 loadConfig 抛错路径
     resolveProxy(t['proxy']);
   } catch (e) {

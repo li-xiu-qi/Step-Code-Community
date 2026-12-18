@@ -45,7 +45,7 @@ async function makeChat(): Promise<Harness> {
   const store = new SessionStore(dir);
   const chat = new PiChat({
     provider: {} as never,
-    systemPrefix: '',
+    buildSystemPrefix: () => '',
     agentsMd: '',
     skillsRef: { current: [] as never },
     subagentRegistry: new Map(),

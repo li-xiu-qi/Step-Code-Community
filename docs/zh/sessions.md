@@ -37,7 +37,7 @@ step-code sessions rename <id> <名字>   # 重命名（等价于选择器里按
 
 ### 会话级状态持久化
 
-以下状态随会话保存，关掉重开恢复会话时一并读回：对话历史、TODO 清单、goal 快照、**权限模式**（manual/auto/yolo）与**模型**。即会话里切了 `/yolo` 或 `/model`，下次恢复该会话仍是当时的模式与模型（命令行 `--yolo`/`--auto`/`--model` 显式指定时优先覆盖）。旧会话快照缺这些字段时回退启动默认。
+以下状态随会话保存，关掉重开恢复会话时一并读回：对话历史、TODO 清单、goal 快照、**权限模式**（manual/auto/yolo）、**工作模式**（`workMode`：code/writing）与**模型**。即会话里切了 `/yolo`、`/mode` 或 `/model`，下次恢复该会话仍是当时的模式与模型（命令行 `--yolo`/`--auto`/`--mode`/`--model` 显式指定时优先覆盖，config.toml 的 `work_mode` 也优先于会话存储值）。旧会话快照缺这些字段时回退启动默认。
 
 ### 恢复时重放历史内容
 

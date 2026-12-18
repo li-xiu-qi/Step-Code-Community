@@ -27,7 +27,7 @@ function makeResumedChat(): PiChat {
   }, { kind: 'user' });
   return new PiChat({
     provider: {} as never,
-    systemPrefix: '',
+    buildSystemPrefix: () => '',
     agentsMd: '',
     skillsRef: { current: [] as never },
     subagentRegistry: new Map(),

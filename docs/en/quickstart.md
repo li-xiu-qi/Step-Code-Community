@@ -63,11 +63,13 @@ Before writing files or running commands, a confirmation prompt appears (this is
 step-code -p "find all TODOs under src"   # non-interactive: print the result and exit
 step-code --continue                      # resume the previous session
 step-code --resume                        # open the session picker
+step-code --mode writing                  # start in writing mode (default is code mode)
 ```
 
 Inside the interactive interface:
 
 - `/help` lists every command
+- `/mode [code|writing]` shows or switches between code and writing mode (applies from the next turn and is saved with the session)
 - `/new` starts a new session
 - `/compact` compacts the context manually
 - `/exit` quits

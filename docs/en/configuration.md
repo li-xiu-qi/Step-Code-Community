@@ -60,6 +60,7 @@ MCP server declarations (`mcp.json`) and `[[hooks]]` follow the same rule: only 
 | `max_tokens` | int | Maximum output tokens per response, default 65536 (enough to hold the budget of the highest thinking level plus headroom for the answer, so thinking cannot consume the entire quota and leave zero output). Not clamped |
 | `language` | string | Interface language: `zh` (default) / `en`. Any other value falls back to `zh` |
 | `permission_mode` | string | Default permission mode: `manual` (default) / `auto` / `yolo`; any other value fails at startup. Priority: the `--yolo` / `--auto` flags > this key > the mode stored in a resumed session. Switching at runtime with `/permission` or `/yolo` does not write back to this key |
+| `work_mode` | string | Default work mode: `code` (default, coding) / `writing` (writing mode); any other value fails at startup. Priority: the `--mode` flag > this key > the `workMode` stored in a resumed session > `code`. Switching at runtime with `/mode` does not write back to this key |
 | `proxy` | string | Proxy URL (must start with `http://` or `https://`; other values fail at startup). Effective priority: the `HTTPS_PROXY` environment variable > this key > direct connection. It applies to global requests through Node's built-in proxy mechanism; `NO_PROXY` can exclude specific domains (for example a domestic endpoint). Read only at startup, so changing this key and running `/reload` requires a restart to take effect |
 | `agents_paths` | string[] | Overrides AGENTS.md collection; see [How AGENTS.md works](./agents-md.md) |
 | `agents_md_max_bytes` | int | Total AGENTS.md budget in UTF-8 bytes, default 32768; `0` or a negative value disables loading. Startup warns when truncation occurs; see [How AGENTS.md works](./agents-md.md) |
@@ -631,7 +632,7 @@ Four failure classes (exit code 1, reported as `error:` with an immediate return
 | File does not exist | Reports the absolute path it looked for |
 | TOML syntax error | Includes the parser's raw error |
 | Top level is not a TOML table | The root of the file is an array or a scalar |
-| Semantic error | `thinking` (budget headroom, and whether `default_level` exists in the level table), an invalid `permission_mode` value, an invalid `proxy` form. These three share the throw path with `loadConfig` and relate to safety and correctness, so they are not downgraded to warnings |
+| Semantic error | `thinking` (budget headroom, and whether `default_level` exists in the level table), an invalid `permission_mode` value, an invalid `work_mode` value, an invalid `proxy` form. These four share the throw path with `loadConfig` and relate to safety and correctness, so they are not downgraded to warnings |
 
 Three warning classes (still exit code 0, listed one per line after the `ok:` line):
 

@@ -54,6 +54,7 @@ MCP server 声明（`mcp.json`）与 `[[hooks]]` 同理，只读用户级一份�
 | `max_tokens` | int | 单次响应最大输出 token，默认 65536（足够容纳最高思考档位的预算 + 正文余量，避免思考吃满配额导致正文零输出）。不做 clamp |
 | `language` | string | 界面语言：`zh`（默认）/ `en`。其他值一律落回 `zh` |
 | `permission_mode` | string | 权限模式默认值：`manual`（默认）/ `auto` / `yolo`，其他值启动报错。优先级：命令行 `--yolo` / `--auto` > 本键 > 恢复会话存储的模式。运行态 `/permission`、`/yolo` 切换不回写本键 |
+| `work_mode` | string | 工作模式默认值：`code`（默认，代码模式）/ `writing`（写作模式），其他值启动报错。优先级：命令行 `--mode` > 本键 > 恢复会话存储的 `workMode` > `code`。运行态 `/mode` 切换不回写本键 |
 | `proxy` | string | 代理 URL（`http://` 或 `https://` 开头，其他值启动报错）。生效优先级：环境变量 `HTTPS_PROXY` > 本键 > 直连。全局请求经 Node 内置代理机制生效；`NO_PROXY` 可排除指定域名（如国内端点）。只在启动时读取，`/reload` 改本键需重启生效 |
 | `agents_paths` | string[] | 覆盖 AGENTS.md 收集，见 [AGENTS.md 机制](./agents-md.md) |
 | `agents_md_max_bytes` | int | AGENTS.md 总量预算（UTF-8 字节），默认 32768；`0` 或负数 = 禁用加载；发生截断时启动会提示，见 [AGENTS.md 机制](./agents-md.md) |
@@ -639,7 +640,7 @@ step-code doctor config ./my.toml    # 校验指定路径
 | 文件不存在 | 报出查找的绝对路径 |
 | TOML 语法错误 | 带上解析器的原始报错 |
 | 顶层不是 TOML 表 | 文件根是数组或标量 |
-| 语义错误 | `thinking`（budget 余量、`default_level` 是否命中档位表）、`permission_mode` 非法值、`proxy` 形态非法——这三项与 `loadConfig` 共用抛错路径，属安全/正确性相关，不降级为警告 |
+| 语义错误 | `thinking`（budget 余量、`default_level` 是否命中档位表）、`permission_mode` 非法值、`work_mode` 非法值、`proxy` 形态非法——这四项与 `loadConfig` 共用抛错路径，属安全/正确性相关，不降级为警告 |
 
 三类警告（退出码仍为 0，逐条列在 `ok:` 行之后）：
 

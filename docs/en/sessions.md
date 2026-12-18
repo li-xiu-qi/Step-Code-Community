@@ -42,7 +42,7 @@ Inside the interactive interface: `/resume` without an id opens the interactive 
 
 ### Session-level state persistence
 
-The following state is saved with the session and read back when you reopen and resume it: conversation history, the TODO list, the goal snapshot, the **permission mode** (manual/auto/yolo), and the **model**. That is, if you switched with `/yolo` or `/model` during a session, resuming that session later still gives you the mode and model from that time (explicit `--yolo`/`--auto`/`--model` on the command line takes precedence). When an older session snapshot lacks these fields, the startup defaults apply.
+The following state is saved with the session and read back when you reopen and resume it: conversation history, the TODO list, the goal snapshot, the **permission mode** (manual/auto/yolo), the **work mode** (`workMode`: code/writing), and the **model**. That is, if you switched with `/yolo`, `/mode`, or `/model` during a session, resuming that session later still gives you the mode and model from that time (explicit `--yolo`/`--auto`/`--mode`/`--model` on the command line takes precedence, and `work_mode` in config.toml also takes precedence over the session's stored value). When an older session snapshot lacks these fields, the startup defaults apply.
 
 ### Replaying history on resume
 

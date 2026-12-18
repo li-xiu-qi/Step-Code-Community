@@ -9,7 +9,7 @@ This page covers day-to-day use of the interactive interface: slash commands, ke
 
 ## Interface layout
 
-The pi-tui terminal interface has a welcome box at the top, the conversation stream in the middle (your input, model replies, tool call cards), and a two-line status bar at the bottom. The first line shows the permission tier (manual green / auto yellow / yolo red), the model name, the status, the background task badge `bg:N`, the autonomous goal badge `goal ● elapsed · turns`, and the send queue badge `queue:N` (highlighted in red when backed up). Badges appear only when relevant and take up no space otherwise. The cwd path is not displayed in the status bar—usually too long and not actionable for in-session decisions.
+The pi-tui terminal interface has a welcome box at the top, the conversation stream in the middle (your input, model replies, tool call cards), and a two-line status bar at the bottom. The first line shows the permission tier (manual green / auto yellow / yolo red), the model name, the status, the background task badge `bg:N`, the autonomous goal badge `goal ● elapsed · turns`, and the send queue badge `queue:N` (highlighted in red when backed up), plus a `writing` badge while in writing mode (not shown in code mode). Badges appear only when relevant and take up no space otherwise. The cwd path is not displayed in the status bar—usually too long and not actionable for in-session decisions.
 
 Text you type while the model is working is not lost: it joins the send queue and is dispatched one entry at a time when the turn ends, with a queue preview above the input box.
 
@@ -27,7 +27,7 @@ When you resume a session (`step-code -r` / `/resume`), the conversation history
 
 Type `/` to bring up the command menu: ↑↓ to select (wrapping around), Tab to complete, Enter to execute, Esc to close the menu and clear the input box. Matching rules: prefix matching takes priority; with exactly 2 characters a subsequence fallback is additionally enabled, covering abbreviations like `cp` → `compact`. The menu shows 6 entries per screen; beyond that it scrolls in a window and shows `(current/total)`.
 
-All 26 commands (the table below has 27 rows, because `/skill reload` is listed separately: it is a subcommand of `/skill`, not a command of its own):
+The table below lists the main commands (`/skill reload` is listed separately: it is a subcommand of `/skill`, not a command of its own):
 
 | Command | What it does |
 |------|------|
@@ -35,6 +35,7 @@ All 26 commands (the table below has 27 rows, because `/skill reload` is listed 
 | `/model [alias]` | With no argument, opens the interactive picker (shows only the current model when no `[models]` are registered); with an argument, switches directly |
 | `/think [level\|off]` | Thinking depth. With no argument, opens the level picker; with an argument, switches directly; `off` stops sending the thinking field for this session |
 | `/permission [manual\|auto\|yolo]` | With no argument, shows the current tier; with an argument, switches (an invalid value behaves like no argument: it only shows, it does not switch) |
+| `/mode [code\|writing]` | With no argument, shows the current work mode and available values; with an argument, switches between code mode (default) and writing mode. Takes effect on the next turn, persists with the session, and does not write back to config.toml |
 | `/yolo` | Switch straight to yolo (allow everything) |
 | `/auto` | Switch straight to auto (writes allowed, bash needs approval) |
 | `/plan` | Toggle plan mode (session-level state, persisted on toggle) |
@@ -72,7 +73,7 @@ Plugins can register their own commands in the form `/<pluginId>:<commandName>`;
 
 Commands typed while the model is running are not all queued. They split into two paths based on whether they change state the current turn depends on:
 
-- **Executed immediately**: `/help`, `/goal`, `/team`, `/loop`, `/sessions`, `/agents`, `/lang`, `/mcp`, `/plugin`, `/tasks`, plus the **argument-free query form** of `/model`, `/provider`, `/permission`, `/skill`, and `/think`. Unknown commands also report immediately, with no need to wait for the turn to end.
+- **Executed immediately**: `/help`, `/goal`, `/team`, `/loop`, `/sessions`, `/agents`, `/lang`, `/mcp`, `/plugin`, `/tasks`, plus the **argument-free query form** of `/model`, `/provider`, `/permission`, `/mode`, `/skill`, and `/think`. Unknown commands also report immediately, with no need to wait for the turn to end.
 - **Queued to the turn boundary**: every other command (those that change history, the session, the model, permissions, or plan mode, or that trigger an exit) joins the send queue just like an ordinary message.
 
 While busy, `/model` with no argument does not open the picker, it only prints a note; `/think` with no argument degrades to a text list of levels; `/fork` and `/export-debug-zip` are refused outright while busy, with a note to try again later.
@@ -277,6 +278,7 @@ step-code export-debug-zip [sessionId]       # export a debug bundle
 |------|------|
 | `-p, --print <prompt>` | Run a single instruction non-interactively |
 | `-y, --yolo` / `--auto` | Permission tier: allow everything / allow writes |
+| `--mode <mode>` | Work mode: `code` (default) or `writing`; any other value fails at startup |
 | `-c, --continue` | Continue the most recent session in the current directory |
 | `-r, --resume [id]` | Resume a session (opens the picker when no id is given) |
 | `--session <id>` | Resume a specific session |
